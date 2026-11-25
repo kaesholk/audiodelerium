@@ -223,6 +223,32 @@ def phase_continuity_loss(stft_real: torch.Tensor, stft_imag: torch.Tensor) -> t
     return ((1.0 - cos_err) * mag_prod).sum() / (mag_prod.sum() + 1e-8)
 
 
+def _apply_phase_mode(wave: torch.Tensor, phase_mode: str) -> torch.Tensor:
+    """Applies optional Griffin-Lim phase reconstruction to a (channels, samples) waveform."""
+    if phase_mode == "original":
+        return wave
+    if phase_mode not in ("hybrid", "griffin-lim"):
+        raise ValueError(
+            f"Unsupported phase_mode: '{phase_mode}'. Valid options are: 'original', 'hybrid', 'griffin-lim'."
+        )
+    mag, phase = audio_to_stft(wave.unsqueeze(0), n_fft=1024, hop_length=256)
+    refined_phase = griffin_lim_refine(
+        mag,
+        n_fft=1024,
+        hop_length=256,
+        num_iters=16 if phase_mode == "hybrid" else 24,
+        init_phase=phase if phase_mode == "hybrid" else None,
+        length=wave.shape[-1],
+    )
+    return stft_to_audio(
+        mag,
+        refined_phase,
+        n_fft=1024,
+        hop_length=256,
+        length=wave.shape[-1],
+    ).squeeze(0)
+
+
 class AudioDreamEngine:
     """
     Executes differentiable audio-native DeepDreaming via PANNs CNN14 on audio waveforms.
@@ -267,6 +293,11 @@ class AudioDreamEngine:
 
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
+
+        if phase_mode not in ("original", "hybrid", "griffin-lim"):
+            raise ValueError(
+                f"Unsupported phase_mode: '{phase_mode}'. Valid options are: 'original', 'hybrid', 'griffin-lim'."
+            )
 
         audio_data, orig_sr = load_audio(input_audio_path)
         orig_waveform_np = audio_data.copy()
@@ -540,7 +571,7 @@ class AudioDreamEngine:
             else:
                 loss_content = F.mse_loss(param, seed_32k)
             diff_samples = torch.abs(param[:, 1:] - param[:, :-1]).mean()
-            dc_offset = torch.abs(param.mean())
+            dc_offset = param.mean(dim=-1).pow(2).mean()
 
             loss_reg = (
                 content_weight * 50.0 * loss_content
@@ -583,32 +614,26 @@ class AudioDreamEngine:
                 dreamed_wave = F.pad(dreamed_wave, (0, orig_samples - dreamed_wave.shape[-1]))
                 seed_wave = F.pad(seed_wave, (0, orig_samples - seed_wave.shape[-1]))
 
-            if phase_mode in ("hybrid", "griffin-lim"):
-                mag, phase = audio_to_stft(dreamed_wave.unsqueeze(0), n_fft=1024, hop_length=256)
-                refined_phase = griffin_lim_refine(
-                    mag,
-                    n_fft=1024,
-                    hop_length=256,
-                    num_iters=16 if phase_mode == "hybrid" else 24,
-                    init_phase=phase if phase_mode == "hybrid" else None,
-                    length=dreamed_wave.shape[-1],
+            # Isolate the dream delta prior to phase reconstruction so Griffin-Lim never leaks carrier energy
+            diff_wave = dreamed_wave - seed_wave
+            residual_wave = _apply_phase_mode(diff_wave, phase_mode)
+
+            if orig_mix == 1.0:
+                output_wave_t = _apply_phase_mode(dreamed_wave, phase_mode)
+            elif orig_mix == 0.0:
+                output_wave_t = residual_wave
+            else:
+                carrier_t = (
+                    seed_wave
+                    if init_noise
+                    else torch.from_numpy(orig_waveform_np.T.astype(np.float32)).to(self.device)
                 )
-                dreamed_wave = stft_to_audio(
-                    mag,
-                    refined_phase,
-                    n_fft=1024,
-                    hop_length=256,
-                    length=dreamed_wave.shape[-1],
-                ).squeeze(0)
+                output_wave_t = _apply_phase_mode(orig_mix * carrier_t + diff_wave, phase_mode)
 
-        dreamed_wave_np = dreamed_wave.cpu().numpy().T
-        seed_wave_np = seed_wave.cpu().numpy().T
-
-        # Save pure dream residual (isolated hallucination with original audio or noise completely subtracted)
-        carrier_np = seed_wave_np if init_noise else orig_waveform_np
-        residual_np = dreamed_wave_np - seed_wave_np
+        carrier_np = seed_wave.cpu().numpy().T if init_noise else orig_waveform_np
+        residual_np = residual_wave.cpu().numpy().T
         res_peak = np.abs(residual_np).max()
-        if res_peak > 0:
+        if res_peak > 1e-6:
             residual_np = (residual_np / res_peak) * 0.95
         residual_wav = output_dir / "dream_residual.wav"
         sf.write(str(residual_wav), residual_np, orig_sr, subtype="PCM_16")
@@ -617,17 +642,13 @@ class AudioDreamEngine:
         else:
             print(f"Saved isolated dream residual (zero original audio) to: {residual_wav}")
 
-        # Blend carrier audio according to orig_mix (0.0 = pure isolated dream, 1.0 = standard dream)
-        if orig_mix != 1.0:
-            diff_np = dreamed_wave_np - seed_wave_np
-            dreamed_wave_np = orig_mix * carrier_np + diff_np
-            blend_peak = np.abs(dreamed_wave_np).max()
-            if blend_peak > 0:
-                dreamed_wave_np = (dreamed_wave_np / blend_peak) * 0.95
-        else:
-            peak = np.abs(dreamed_wave_np).max()
-            if peak > 0.95:
+        dreamed_wave_np = output_wave_t.cpu().numpy().T
+        peak = np.abs(dreamed_wave_np).max()
+        if orig_mix == 0.0:
+            if peak > 1e-6:
                 dreamed_wave_np = (dreamed_wave_np / peak) * 0.95
+        elif peak > 0.95:
+            dreamed_wave_np = (dreamed_wave_np / peak) * 0.95
 
         output_wav = output_dir / "dreamed_audio.wav"
         sf.write(str(output_wav), dreamed_wave_np, orig_sr, subtype="PCM_16")

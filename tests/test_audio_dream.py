@@ -482,6 +482,47 @@ def test_target_precedence_and_channel_validation(device, dummy_wav, tmp_path):
         )
 
 
+def test_griffin_lim_residual_isolation_and_orig_mix_scale(device, tmp_path):
+    sr = 32000
+    t = np.linspace(0, 1.0, sr, endpoint=False)
+    quiet = (0.05 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+    in_wav = tmp_path / "quiet.wav"
+    sf.write(str(in_wav), quiet, sr)
+
+    engine = AudioDreamEngine(device=device)
+
+    # Zero-step-change + Griffin-Lim should yield silence in residual (no phase-mismatch carrier leakage)
+    out_gl = engine.dream(
+        input_audio_path=in_wav,
+        output_dir=tmp_path / "gl_zero_delta",
+        model_type="cnn14",
+        layer="conv_block2",
+        lr=0.0,
+        phase_mode="griffin-lim",
+        orig_mix=0.0,
+        num_steps=1,
+        load_pretrained=False,
+    )
+    out_data, _ = sf.read(str(out_gl))
+    res_data, _ = sf.read(str(out_gl.parent / "dream_residual.wav"))
+    assert np.allclose(out_data, 0.0, atol=1e-4)
+    assert np.allclose(res_data, 0.0, atol=1e-4)
+
+    # orig_mix=0.5 should preserve quiet carrier scale (~0.025) rather than peak-boosting to 0.95
+    out_mix = engine.dream(
+        input_audio_path=in_wav,
+        output_dir=tmp_path / "quiet_mix",
+        model_type="cnn14",
+        layer="conv_block2",
+        lr=0.0,
+        orig_mix=0.5,
+        num_steps=1,
+        load_pretrained=False,
+    )
+    mix_data, _ = sf.read(str(out_mix))
+    assert 0.01 < np.abs(mix_data).max() < 0.05
+
+
 def test_load_audio(dummy_wav):
     # Test WAV
     data, sr = load_audio(dummy_wav)
