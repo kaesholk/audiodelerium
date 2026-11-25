@@ -197,22 +197,24 @@ def compute_audio_descriptors(wav_path: Path, target_sr: int = 32000) -> Dict[st
     else:
         mod_slow_ratio = mod_mid_ratio = mod_fast_ratio = 0.0
 
-    # 11. Inter-frame Phase Coherence Error (matches engine.py PANNs STFT convention n_fft=1024, hop=320)
+    # 11. Second-order Inter-frame Phase Continuity Error (instantaneous frequency smoothness)
     n_fft_p, hop_p = 1024, 320
-    if len(x) >= n_fft_p + hop_p:
+    if len(x) >= n_fft_p + 2 * hop_p:
         win_p = np.hanning(n_fft_p)
         nf_p = 1 + (len(x) - n_fft_p) // hop_p
         fr_p = np.stack([x[i * hop_p : i * hop_p + n_fft_p] * win_p for i in range(nf_p)], axis=0)
         stft_p = np.fft.rfft(fr_p, axis=1)
         r0, i0 = stft_p[:-1].real, stft_p[:-1].imag
         r1, i1 = stft_p[1:].real, stft_p[1:].imag
-        k_bins = np.arange(n_fft_p // 2 + 1)
-        rot = -2.0 * np.pi * hop_p * k_bins / n_fft_p
-        prod_r = r1 * r0 + i1 * i0
-        prod_i = i1 * r0 - r1 * i0
-        z_r = prod_r * np.cos(rot)[None, :] - prod_i * np.sin(rot)[None, :]
-        mag_prod = np.sqrt((r0 ** 2 + i0 ** 2 + 1e-8) * (r1 ** 2 + i1 ** 2 + 1e-8))
-        cos_err = z_r / (mag_prod + 1e-8)
+        pr = r1 * r0 + i1 * i0
+        pi_ = i1 * r0 - r1 * i0
+        pr0, pi0 = pr[:-1], pi_[:-1]
+        pr1, pi1 = pr[1:], pi_[1:]
+        re_acc = pr1 * pr0 + pi1 * pi0
+        mag0 = np.sqrt(pr0 ** 2 + pi0 ** 2 + 1e-12)
+        mag1 = np.sqrt(pr1 ** 2 + pi1 ** 2 + 1e-12)
+        mag_prod = mag0 * mag1
+        cos_err = re_acc / (mag_prod + 1e-8)
         phase_err = float(np.sum((1.0 - cos_err) * mag_prod) / (np.sum(mag_prod) + 1e-8))
     else:
         phase_err = 0.0

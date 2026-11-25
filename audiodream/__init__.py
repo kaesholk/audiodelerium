@@ -3,7 +3,13 @@ AudioDream: Differentiable Audio DeepDream in Python.
 Audio-Native Neural Synthesis & Activation Maximization (PANNs CNN14).
 """
 
-from .engine import AudioDreamEngine, build_spectral_mask, load_audio, parse_f0
+from .engine import (
+    AudioDreamEngine,
+    build_spectral_mask,
+    load_audio,
+    parse_f0,
+    phase_continuity_loss,
+)
 from .panns import PANNsCNN14, WavegramCNN14, load_model
 from .spectrogram import (
     audio_to_stft,
@@ -21,6 +27,7 @@ __all__ = [
     "WavegramCNN14",
     "load_model",
     "parse_f0",
+    "phase_continuity_loss",
     "build_spectral_mask",
     "audio_to_stft",
     "stft_to_audio",

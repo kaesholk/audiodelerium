@@ -9,7 +9,13 @@ import pytest
 import soundfile as sf
 import torch
 
-from audiodream.engine import AudioDreamEngine, build_spectral_mask, load_audio, parse_f0
+from audiodream.engine import (
+    AudioDreamEngine,
+    build_spectral_mask,
+    load_audio,
+    parse_f0,
+    phase_continuity_loss,
+)
 from audiodream.panns import PANNsCNN14, WavegramCNN14
 from audiodream.spectrogram import (
     audio_to_stft,
@@ -492,5 +498,54 @@ def test_coprime_varispeed_and_bounds(device, dummy_wav, tmp_path):
             num_steps=2,
             load_pretrained=False,
         )
+
+
+def test_phase_continuity_and_wavegram_regularization(device, dummy_wav, tmp_path):
+    from audiodream.panns import STFT
+
+    stft = STFT(1024, 320).to(device)
+    t = torch.arange(32000, device=device, dtype=torch.float32) / 32000.0
+    # Off-bin pure tone (A2 = 110 Hz) should have near-zero interior phase error
+    sine = torch.sin(2.0 * np.pi * 110.0 * t).view(1, 1, -1).requires_grad_(True)
+    r, i = stft(sine)
+    err_sine = phase_continuity_loss(r[:, :, 2:-2, :], i[:, :, 2:-2, :])
+    assert err_sine.item() < 1e-4
+    err_sine.backward()
+    assert torch.isfinite(sine.grad).all()
+
+    noise = torch.randn(1, 1, 32000, device=device)
+    rn, in_ = stft(noise)
+    err_noise = phase_continuity_loss(rn[:, :, 2:-2, :], in_[:, :, 2:-2, :])
+    assert err_noise.item() > 0.2
+
+    # Wavegram must actively optimize with phase_weight > 0 (not silently ignore it)
+    engine = AudioDreamEngine(device=device)
+    np.random.seed(7)
+    torch.manual_seed(7)
+    out_zero = engine.dream(
+        input_audio_path=dummy_wav,
+        output_dir=tmp_path / "wg_phase0",
+        model_type="wavegram",
+        layer="pre_block2",
+        init_noise=True,
+        phase_weight=0.0,
+        num_steps=2,
+        load_pretrained=False,
+    )
+    np.random.seed(7)
+    torch.manual_seed(7)
+    out_reg = engine.dream(
+        input_audio_path=dummy_wav,
+        output_dir=tmp_path / "wg_phase5",
+        model_type="wavegram",
+        layer="pre_block2",
+        init_noise=True,
+        phase_weight=5.0,
+        num_steps=2,
+        load_pretrained=False,
+    )
+    d0, _ = sf.read(str(out_zero))
+    d5, _ = sf.read(str(out_reg))
+    assert np.abs(d0 - d5).max() > 1e-4
 
 

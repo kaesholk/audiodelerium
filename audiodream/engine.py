@@ -197,6 +197,32 @@ def build_spectral_mask(
         )
 
 
+def phase_continuity_loss(stft_real: torch.Tensor, stft_imag: torch.Tensor) -> torch.Tensor:
+    """
+    Second-order inter-frame phase continuity penalty (instantaneous frequency smoothness).
+    Measures consistency between consecutive frame-to-frame phase advances, which vanishes
+    for steady sinusoids at any frequency (including off-bin pitches and window sidelobes)
+    while penalizing random frame-to-frame phase flutter.
+    stft_real, stft_imag: (batch, channels, time_frames, freq_bins)
+    """
+    if stft_real.shape[2] < 3:
+        return torch.tensor(0.0, device=stft_real.device)
+
+    r0, i0 = stft_real[:, :, :-1, :], stft_imag[:, :, :-1, :]
+    r1, i1 = stft_real[:, :, 1:, :], stft_imag[:, :, 1:, :]
+    pr = r1 * r0 + i1 * i0
+    pi_ = i1 * r0 - r1 * i0
+
+    pr0, pi0 = pr[:, :, :-1, :], pi_[:, :, :-1, :]
+    pr1, pi1 = pr[:, :, 1:, :], pi_[:, :, 1:, :]
+    re_acc = pr1 * pr0 + pi1 * pi0
+    mag0 = torch.sqrt(pr0.pow(2) + pi0.pow(2) + 1e-12)
+    mag1 = torch.sqrt(pr1.pow(2) + pi1.pow(2) + 1e-12)
+    mag_prod = mag0 * mag1
+    cos_err = re_acc / (mag_prod + 1e-8)
+    return ((1.0 - cos_err) * mag_prod).sum() / (mag_prod.sum() + 1e-8)
+
+
 class AudioDreamEngine:
     """
     Executes differentiable audio-native DeepDreaming via PANNs CNN14 on audio waveforms.
@@ -406,11 +432,7 @@ class AudioDreamEngine:
             device=self.device,
         )
 
-        # Precompute phase rotation coefficients for phase continuity regularizer (513 bins for n_fft=1024)
-        k_bins = torch.arange(513, device=self.device).float()
-        rot_bins = -2.0 * np.pi * 5.0 * k_bins / 16.0
-        phase_cos_rot = torch.cos(rot_bins).view(1, 1, 1, 513)
-        phase_sin_rot = torch.sin(rot_bins).view(1, 1, 1, 513)
+        phase_window = torch.hann_window(1024, periodic=True, device=self.device) if phase_weight > 0 else None
 
         model_name_str = "Wavegram-CNN14 (Raw Waveform)" if isinstance(panns, WavegramCNN14) else "CNN14 (Spectrogram)"
         print(f"\n--- Running Audio DeepDream ({model_name_str}) ---")
@@ -505,39 +527,38 @@ class AudioDreamEngine:
                         loss_components.append(loss_layer)
                         metrics["energy"] = f"{act.pow(2).mean().item():.2f}"
 
-            # Phase continuity regularization: penalizes inter-frame phase flutter to eliminate bubbly vocoder artifact
-            if phase_weight > 0 and "stft_real" in out and "stft_imag" in out:
-                r, i = out["stft_real"], out["stft_imag"]
-                r0, i0 = r[:, :, :-1, :], i[:, :, :-1, :]
-                r1, i1 = r[:, :, 1:, :], i[:, :, 1:, :]
-
-                prod_r = r1 * r0 + i1 * i0
-                prod_i = i1 * r0 - r1 * i0
-
-                z_r = prod_r * phase_cos_rot - prod_i * phase_sin_rot
-                mag_prod = torch.sqrt((r0.pow(2) + i0.pow(2) + 1e-8) * (r1.pow(2) + i1.pow(2) + 1e-8))
-
-                cos_err = z_r / (mag_prod + 1e-8)
-                l_phase = ((1.0 - cos_err) * mag_prod).sum() / (mag_prod.sum() + 1e-8)
+            # Phase continuity regularization (compute STFT directly if backbone omits it, e.g. Wavegram)
+            loss_phase = torch.tensor(0.0, device=self.device)
+            if phase_weight > 0:
+                if "stft_real" in out and "stft_imag" in out:
+                    r, i = out["stft_real"], out["stft_imag"]
+                else:
+                    phase_stft = torch.stft(
+                        mono.reshape(1, -1),
+                        n_fft=1024,
+                        hop_length=320,
+                        window=phase_window,
+                        center=True,
+                        pad_mode="reflect",
+                        return_complex=True,
+                    ).unsqueeze(1).transpose(2, 3)
+                    r, i = phase_stft.real, phase_stft.imag
+                l_phase = phase_continuity_loss(r, i)
                 loss_phase = phase_weight * l_phase
-                loss_components.append(loss_phase)
                 metrics["phase_err"] = f"{l_phase.item():.3f}"
 
-            # Regularization:
-            # 1. Content preservation: keeps original audio structure recognizable (only if not starting from noise)
             if init_noise:
                 loss_content = torch.tensor(0.0, device=self.device)
             else:
                 loss_content = F.mse_loss(param, seed_32k)
-            # 2. Acoustic smoothness: penalizes sample jitter / high-frequency noise
             diff_samples = torch.abs(param[:, 1:] - param[:, :-1]).mean()
-            # 3. Prevent DC drift
             dc_offset = torch.abs(param.mean())
 
             loss_reg = (
                 content_weight * 50.0 * loss_content
                 + smooth_weight * diff_samples
                 + 1.0 * dc_offset
+                + loss_phase
             )
 
             total_loss = dream_weight * sum(loss_components) + loss_reg
