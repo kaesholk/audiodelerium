@@ -669,3 +669,45 @@ def test_evaluate_paper_descriptors_resampling_and_diagonal(tmp_path):
     assert desc_step["temporal_nonstationarity"] > 0.4
 
 
+def test_chunked_gradient_accumulation(device, tmp_path):
+    from audiodream.cli import parse_args
+
+    args = parse_args(["-i", "dummy.wav", "--chunk-seconds", "10.0"])
+    assert args.chunk_seconds == 10.0
+
+    # 5.0s stereo audio with chunk_seconds=2.0 runs across 3 overlapping windows
+    sr = 32000
+    t = np.linspace(0, 5.0, sr * 5, endpoint=False)
+    sig = (0.3 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    stereo = np.stack([sig, sig], axis=1)
+    long_wav = tmp_path / "five_sec.wav"
+    sf.write(str(long_wav), stereo, sr)
+
+    engine = AudioDreamEngine(device=device)
+    out = engine.dream(
+        input_audio_path=long_wav,
+        output_dir=tmp_path / "chunked_out",
+        model_type="cnn14",
+        layer="conv_block2",
+        chunk_seconds=2.0,
+        num_steps=2,
+        load_pretrained=False,
+    )
+    assert out.exists()
+    data, out_sr = sf.read(str(out))
+    assert out_sr == sr
+    assert len(data) == sr * 5
+    with open(out.parent / "summary.json") as f:
+        s = json.load(f)
+    assert s["chunk_seconds"] == 2.0
+
+    with pytest.raises(ValueError, match="chunk_seconds"):
+        engine.dream(
+            input_audio_path=long_wav,
+            output_dir=tmp_path / "bad_chunk",
+            chunk_seconds=0.5,
+            num_steps=1,
+            load_pretrained=False,
+        )
+
+

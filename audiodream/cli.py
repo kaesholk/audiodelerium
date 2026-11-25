@@ -133,6 +133,12 @@ def parse_args(args=None):
         help="Initialize optimization from random noise instead of the input audio (creates pure acoustic hallucinations from scratch)",
     )
     parser.add_argument(
+        "--chunk-seconds",
+        type=float,
+        default=20.0,
+        help="Maximum audio window (in seconds at 32 kHz) per forward/backward pass for gradient accumulation on long inputs (default: 20.0; set to 0 to disable chunking)",
+    )
+    parser.add_argument(
         "--out-dir",
         "-o",
         type=Path,
@@ -178,6 +184,7 @@ def main(argv=None):
         smooth_weight=args.smooth_weight,
         orig_mix=args.orig_mix,
         init_noise=args.init_noise,
+        chunk_seconds=args.chunk_seconds,
         num_steps=args.steps,
         lr=args.lr,
     )

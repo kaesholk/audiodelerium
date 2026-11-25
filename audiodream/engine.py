@@ -249,6 +249,31 @@ def _apply_phase_mode(wave: torch.Tensor, phase_mode: str) -> torch.Tensor:
     ).squeeze(0)
 
 
+def _compute_chunk_windows(
+    total_samples: int,
+    chunk_samples: Optional[int],
+    overlap_samples: int,
+) -> List[Tuple[int, int, float]]:
+    """
+    Splits [0, total_samples) into balanced windows (win_start, win_end, loss_weight)
+    so per-chunk backward passes bound activation VRAM on long inputs.
+    """
+    if chunk_samples is None or total_samples <= chunk_samples:
+        return [(0, total_samples, 1.0)]
+
+    n_chunks = int(np.ceil(total_samples / chunk_samples))
+    boundaries = np.linspace(0, total_samples, n_chunks + 1, dtype=int)
+    half_ov = overlap_samples // 2
+    windows: List[Tuple[int, int, float]] = []
+    for c in range(n_chunks):
+        core_start, core_end = int(boundaries[c]), int(boundaries[c + 1])
+        win_start = max(0, core_start - half_ov)
+        win_end = min(total_samples, core_end + half_ov)
+        weight = (core_end - core_start) / float(total_samples)
+        windows.append((win_start, win_end, weight))
+    return windows
+
+
 class AudioDreamEngine:
     """
     Executes differentiable audio-native DeepDreaming via PANNs CNN14 on audio waveforms.
@@ -278,6 +303,7 @@ class AudioDreamEngine:
         orig_mix: float = 1.0,
         init_noise: bool = False,
         use_jitter: bool = True,
+        chunk_seconds: Optional[float] = 20.0,
         num_steps: int = 30,
         lr: Optional[float] = None,
         load_pretrained: bool = True,
@@ -329,6 +355,14 @@ class AudioDreamEngine:
             wave_32k = aF.resample(wave_t, orig_freq=down_freq, new_freq=up_freq)
         else:
             wave_32k = wave_t
+        del wave_t
+
+        if chunk_seconds is not None and chunk_seconds > 0:
+            if chunk_seconds < 2.0:
+                raise ValueError(f"chunk_seconds must be >= 2.0 (or 0/None to disable), got {chunk_seconds}")
+            chunk_samples: Optional[int] = int(round(chunk_seconds * target_sr))
+        else:
+            chunk_samples = None
 
         # Initialize AudioSet model: Wavegram-CNN14 (raw waveform) or CNN14 (spectrogram)
         panns = load_model(
@@ -457,6 +491,8 @@ class AudioDreamEngine:
         )
 
         phase_window = torch.hann_window(1024, periodic=True, device=self.device) if phase_weight > 0 else None
+        overlap_samples = min(int(0.5 * target_sr), chunk_samples // 4) if chunk_samples else 0
+        chunk_windows = _compute_chunk_windows(wave_32k.shape[-1], chunk_samples, overlap_samples)
 
         model_name_str = "Wavegram-CNN14 (Raw Waveform)" if isinstance(panns, WavegramCNN14) else "CNN14 (Spectrogram)"
         print(f"\n--- Running Audio DeepDream ({model_name_str}) ---")
@@ -491,6 +527,8 @@ class AudioDreamEngine:
             speed_str += f" [negative factor {speed_val} -> {speed_factor:.3f}x ({abs(speed_val):.1f}x slower)]"
         print(f"  Time Scale (Varispeed): {speed_str}")
         print(f"  Phase Management: Mode: '{phase_mode}', Continuity Weight: {phase_weight}")
+        if len(chunk_windows) > 1:
+            print(f"  Memory Chunking: {len(chunk_windows)} windows (~{chunk_seconds:.1f}s each, gradient-accumulated)")
         print(f"  Steps: {num_steps}, LR: {lr}, Content Weight: {content_weight}, Orig Mix: {orig_mix}")
 
         pbar = tqdm(range(num_steps), desc="Dreaming Audio")
@@ -508,27 +546,31 @@ class AudioDreamEngine:
             # Mono downmix for evaluation so multi-channel audio receives coherent gradients
             mono = jittered.mean(dim=0, keepdim=True) if jittered.shape[0] > 1 else jittered
 
-            # Determine active stage in layer schedule
             stage_idx = min(int(step * len(parsed_schedule) / num_steps), len(parsed_schedule) - 1)
             active_stage = parsed_schedule[stage_idx]
             active_layer = active_stage["layer_name"] if active_stage["type"] == "layer" else None
 
-            out = panns(mono, target_layer=active_layer)
-
-            loss_components = []
             metrics = {"stage": active_stage["display"]}
+            total_dream_val = 0.0
+            prob_val = 0.0
+            energy_val = 0.0
+            energy_key = None
+            phase_err_val = 0.0
 
-            if active_stage["type"] == "class":
-                st_class_idx = active_stage["class_idx"]
-                logit = out["logits"][:, st_class_idx]
-                prob = out["clipwise_output"][:, st_class_idx]
-                # Maximize unnormalized logit to prevent gradient explosion
-                loss_class = -logit.mean()
-                loss_components.append(loss_class)
-                metrics["prob"] = f"{prob.mean().item():.3f}"
+            for win_start, win_end, chunk_weight in chunk_windows:
+                chunk_mono = mono[:, win_start:win_end]
+                out = panns(chunk_mono, target_layer=active_layer)
 
-            elif active_stage["type"] == "layer":
-                if "target_activation" in out:
+                chunk_dream_loss = torch.tensor(0.0, device=self.device)
+                if active_stage["type"] == "class":
+                    st_class_idx = active_stage["class_idx"]
+                    logit = out["logits"][:, st_class_idx]
+                    prob = out["clipwise_output"][:, st_class_idx]
+                    # Maximize unnormalized logit to prevent gradient explosion
+                    chunk_dream_loss = -logit.mean()
+                    prob_val += prob.mean().item() * chunk_weight
+
+                elif active_stage["type"] == "layer" and "target_activation" in out:
                     act = out["target_activation"]
                     if channel is not None:
                         num_channels = act.shape[1]
@@ -538,33 +580,48 @@ class AudioDreamEngine:
                                 f"(has {num_channels} channels, valid range: 0-{num_channels - 1})"
                             )
                         chan_act = act[:, channel, ...]
-                        loss_layer = -chan_act.pow(2).mean() * 0.1
-                        loss_components.append(loss_layer)
-                        metrics["chan_energy"] = f"{chan_act.pow(2).mean().item():.2f}"
+                        energy_mean = chan_act.pow(2).mean()
+                        chunk_dream_loss = -energy_mean * 0.1
+                        energy_val += energy_mean.item() * chunk_weight
+                        energy_key = "chan_energy"
                     else:
-                        loss_layer = -act.pow(2).mean() * 0.1
-                        loss_components.append(loss_layer)
-                        metrics["energy"] = f"{act.pow(2).mean().item():.2f}"
+                        energy_mean = act.pow(2).mean()
+                        chunk_dream_loss = -energy_mean * 0.1
+                        energy_val += energy_mean.item() * chunk_weight
+                        energy_key = "energy"
 
-            # Phase continuity regularization (compute STFT directly if backbone omits it, e.g. Wavegram)
-            loss_phase = torch.tensor(0.0, device=self.device)
+                chunk_phase_loss = torch.tensor(0.0, device=self.device)
+                if phase_weight > 0:
+                    if "stft_real" in out and "stft_imag" in out:
+                        r, i = out["stft_real"], out["stft_imag"]
+                    else:
+                        phase_stft = torch.stft(
+                            chunk_mono.reshape(1, -1),
+                            n_fft=1024,
+                            hop_length=320,
+                            window=phase_window,
+                            center=True,
+                            pad_mode="reflect",
+                            return_complex=True,
+                        ).unsqueeze(1).transpose(2, 3)
+                        r, i = phase_stft.real, phase_stft.imag
+                    l_phase = phase_continuity_loss(r, i)
+                    chunk_phase_loss = phase_weight * l_phase
+                    phase_err_val += l_phase.item() * chunk_weight
+
+                chunk_total = (dream_weight * chunk_dream_loss + chunk_phase_loss) * chunk_weight
+                if chunk_total.requires_grad:
+                    chunk_total.backward()
+                total_dream_val += chunk_total.item()
+
+            del jittered, mono
+
+            if active_stage["type"] == "class":
+                metrics["prob"] = f"{prob_val:.3f}"
+            elif energy_key is not None:
+                metrics[energy_key] = f"{energy_val:.2f}"
             if phase_weight > 0:
-                if "stft_real" in out and "stft_imag" in out:
-                    r, i = out["stft_real"], out["stft_imag"]
-                else:
-                    phase_stft = torch.stft(
-                        mono.reshape(1, -1),
-                        n_fft=1024,
-                        hop_length=320,
-                        window=phase_window,
-                        center=True,
-                        pad_mode="reflect",
-                        return_complex=True,
-                    ).unsqueeze(1).transpose(2, 3)
-                    r, i = phase_stft.real, phase_stft.imag
-                l_phase = phase_continuity_loss(r, i)
-                loss_phase = phase_weight * l_phase
-                metrics["phase_err"] = f"{l_phase.item():.3f}"
+                metrics["phase_err"] = f"{phase_err_val:.3f}"
 
             if init_noise:
                 loss_content = torch.tensor(0.0, device=self.device)
@@ -577,11 +634,11 @@ class AudioDreamEngine:
                 content_weight * 50.0 * loss_content
                 + smooth_weight * diff_samples
                 + 1.0 * dc_offset
-                + loss_phase
             )
+            if loss_reg.requires_grad:
+                loss_reg.backward()
 
-            total_loss = dream_weight * sum(loss_components) + loss_reg
-            total_loss.backward()
+            total_loss_val = total_dream_val + loss_reg.item()
 
             # Gradient spectral conditioning (linear, log pink-tilt, or harmonic overtone grid)
             if param.grad is not None:
@@ -596,7 +653,13 @@ class AudioDreamEngine:
             with torch.no_grad():
                 param.clamp_(-1.0, 1.0)
 
-            pbar.set_postfix({"loss": f"{total_loss.item():.4f}", **metrics})
+            pbar.set_postfix({"loss": f"{total_loss_val:.4f}", **metrics})
+
+        # Release optimizer/mask memory before post-optimization resampling
+        del optimizer, spectral_mask
+        param.grad = None
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
 
         # Resample back to original sample rate and duration (inverse varispeed restoration)
         with torch.no_grad():
@@ -689,6 +752,7 @@ class AudioDreamEngine:
             "speed_factor": speed_factor,
             "sample_rate": orig_sr,
             "steps": num_steps,
+            "chunk_seconds": chunk_seconds if len(chunk_windows) > 1 else None,
             "orig_mix": orig_mix,
             "init_noise": init_noise,
             "files": {
