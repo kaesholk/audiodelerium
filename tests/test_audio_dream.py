@@ -90,6 +90,9 @@ def test_panns_architecture(device):
     assert "stft_imag" in out
 
     assert model.get_class_index(0) == 0
+    assert model.get_class_index("158") == 158
+    with pytest.raises(ValueError):
+        model.get_class_index("999")
     if "Guitar" in model.labels.values():
         idx = model.get_class_index("Guitar")
         assert isinstance(idx, int)

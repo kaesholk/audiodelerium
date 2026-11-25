@@ -7,6 +7,7 @@ sound event targeting, and acoustic layer energy maximization.
 import csv
 import math
 from pathlib import Path
+import re
 from typing import Dict, Optional, Tuple, Union
 import urllib.request
 import torch
@@ -29,18 +30,19 @@ def _get_cache_dir() -> Path:
 
 
 def _download_file(url: str, dest_path: Path, desc: str) -> bool:
-    """Downloads a file with progress bar and proper browser headers to avoid 403s."""
-    if dest_path.exists() and dest_path.stat().st_size > 1000000:
+    """Downloads a file atomically with a progress bar and browser User-Agent header."""
+    if dest_path.exists() and dest_path.stat().st_size > 1_000_000:
         return True
     print(f"\nDownloading {desc} to {dest_path}...")
+    tmp_path = dest_path.with_name(dest_path.name + ".tmp")
     try:
         req = urllib.request.Request(
             url,
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
         )
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=60) as resp:
             total_size = int(resp.headers.get("content-length", 0))
-            with open(dest_path, "wb") as f, tqdm(
+            with open(tmp_path, "wb") as f, tqdm(
                 total=total_size, unit="B", unit_scale=True, desc=desc
             ) as pbar:
                 while True:
@@ -49,8 +51,10 @@ def _download_file(url: str, dest_path: Path, desc: str) -> bool:
                         break
                     f.write(chunk)
                     pbar.update(len(chunk))
+        tmp_path.replace(dest_path)
         return True
     except Exception as e:
+        tmp_path.unlink(missing_ok=True)
         print(f"Warning: Download failed ({e}).")
         return False
 
@@ -228,10 +232,17 @@ class _AudioSetBaseModel(nn.Module):
         labels_path = cache_dir / "class_labels_indices.csv"
 
         if not labels_path.exists():
+            tmp_path = labels_path.with_name(labels_path.name + ".tmp")
             try:
-                urllib.request.urlretrieve(AUDIOSET_LABELS_URL, str(labels_path))
+                req = urllib.request.Request(
+                    AUDIOSET_LABELS_URL,
+                    headers={"User-Agent": "Mozilla/5.0"},
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    tmp_path.write_bytes(resp.read())
+                tmp_path.replace(labels_path)
             except Exception:
-                pass
+                tmp_path.unlink(missing_ok=True)
 
         if labels_path.exists():
             try:
@@ -246,20 +257,35 @@ class _AudioSetBaseModel(nn.Module):
 
         # Fallback minimal labels if offline
         if not self.labels:
-            self.labels[0] = "Speech"
-            self.labels[137] = "Music"
-            self.labels[138] = "Musical instrument"
-            self.labels[140] = "Guitar"
-            self.labels[141] = "Electric guitar"
+            self.labels.update({
+                0: "Speech",
+                81: "Cat",
+                137: "Music",
+                138: "Musical instrument",
+                140: "Guitar",
+                141: "Electric guitar",
+                153: "Piano",
+                158: "Synthesizer",
+                164: "Drum",
+                286: "Thunderstorm",
+                289: "Rain",
+            })
 
     def get_class_index(self, target: Union[int, str]) -> int:
-        """Finds class index by integer ID or fuzzy name match."""
+        """Finds class index by integer ID (int or numeric string) or case-insensitive name match."""
         if isinstance(target, int):
             if 0 <= target < self.classes_num:
                 return target
             raise ValueError(f"Class index {target} out of range (0-{self.classes_num-1})")
 
-        target_lower = str(target).strip().lower()
+        target_str = str(target).strip()
+        if re.fullmatch(r"-?\d+", target_str):
+            idx = int(target_str)
+            if 0 <= idx < self.classes_num:
+                return idx
+            raise ValueError(f"Class index {idx} out of range (0-{self.classes_num-1})")
+
+        target_lower = target_str.lower()
         for idx, name in self.labels.items():
             if name.lower() == target_lower:
                 return idx
@@ -272,12 +298,12 @@ class _AudioSetBaseModel(nn.Module):
     def _load_checkpoint(self, url: str, filename: str, desc: str, model_label: str) -> None:
         """Downloads and loads pretrained Zenodo weights into matching PyTorch layers."""
         ckpt_path = _get_cache_dir() / filename
-        if not ckpt_path.exists():
+        if not ckpt_path.exists() or ckpt_path.stat().st_size <= 1_000_000:
             _download_file(url, ckpt_path, desc)
 
-        if ckpt_path.exists() and ckpt_path.stat().st_size > 1000000:
+        if ckpt_path.exists() and ckpt_path.stat().st_size > 1_000_000:
             try:
-                ckpt = torch.load(str(ckpt_path), map_location="cpu")
+                ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
                 state_dict = ckpt["model"] if "model" in ckpt else ckpt
                 model_state = self.state_dict()
                 filtered = {
@@ -338,6 +364,16 @@ class PANNsCNN14(_AudioSetBaseModel):
     PANNs CNN14 model with 6 convolutional blocks, 2048-dim latent space,
     and 527 AudioSet classification outputs.
     """
+
+    VALID_LAYERS = (
+        "conv_block1",
+        "conv_block2",
+        "conv_block3",
+        "conv_block4",
+        "conv_block5",
+        "conv_block6",
+        "fc1",
+    )
 
     def __init__(
         self,
@@ -433,6 +469,20 @@ class WavegramCNN14(_AudioSetBaseModel):
     Operates directly on the raw waveform in the time domain using learnable 1D filterbanks
     and 2D convolutions, preserving phase coherence and avoiding STFT magnitude discarding.
     """
+
+    VALID_LAYERS = (
+        "pre_conv0",
+        "pre_block1",
+        "pre_block2",
+        "pre_block3",
+        "pre_block4",
+        "conv_block2",
+        "conv_block3",
+        "conv_block4",
+        "conv_block5",
+        "conv_block6",
+        "fc1",
+    )
 
     def __init__(
         self,
