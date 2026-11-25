@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "audiodream"
+version = "0.1.0"
+description = "Audio DeepDream: Differentiable Audio-Native Neural Synthesis & Activation Maximization"
+readme = "README.md"
+authors = [{ name = "AudioDream Research" }]
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.0.0",
+    "torchaudio>=2.0.0",
+    "soundfile>=0.12.0",
+    "matplotlib>=3.7.0",
+    "numpy>=1.22.0",
+    "tqdm>=4.65.0",
+    "imageio-ffmpeg>=0.4.0",
+]
+
+[project.scripts]
+audiodream = "audiodream.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["audiodream*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

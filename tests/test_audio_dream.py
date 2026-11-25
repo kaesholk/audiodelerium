@@ -1,0 +1,458 @@
+"""
+Unit tests for AudioDream: STFT spectrogram inversion, PANNs model, and engine.
+"""
+
+from pathlib import Path
+import json
+import numpy as np
+import pytest
+import soundfile as sf
+import torch
+
+from audiodream.engine import AudioDreamEngine, build_spectral_mask, load_audio, parse_f0
+from audiodream.panns import PANNsCNN14, WavegramCNN14, load_model
+from audiodream.spectrogram import (
+    audio_to_stft,
+    griffin_lim_refine,
+    plot_spectrogram_comparison,
+    stft_to_audio,
+)
+
+
+@pytest.fixture
+def device():
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+@pytest.fixture
+def dummy_wav(tmp_path):
+    """Creates a 1.0 second 44.1 kHz synthetic stereo sine wave."""
+    sr = 44100
+    t = np.linspace(0, 1.0, sr, endpoint=False)
+    sig = 0.5 * np.sin(2 * np.pi * 440 * t)
+    stereo = np.stack([sig, sig], axis=1).astype(np.float32)
+    path = tmp_path / "test_tone.wav"
+    sf.write(str(path), stereo, sr)
+    return path
+
+
+def test_stft_istft_reconstruction(device):
+    sr = 44100
+    t = torch.linspace(0, 1.0, sr, device=device)
+    wave = (0.5 * torch.sin(2 * np.pi * 330 * t)).unsqueeze(0).unsqueeze(0)  # (1, 1, T)
+
+    mag, phase = audio_to_stft(wave, n_fft=1024, hop_length=256)
+    recon = stft_to_audio(mag, phase, n_fft=1024, hop_length=256, length=sr)
+
+    diff = torch.abs(wave - recon).max().item()
+    assert diff < 1e-4
+
+
+def test_griffin_lim_refine(device):
+    sr = 44100
+    wave = torch.randn(1, 1, sr // 4, device=device)
+    mag, phase_orig = audio_to_stft(wave, n_fft=1024, hop_length=256)
+
+    phase_gl = griffin_lim_refine(mag, n_fft=1024, hop_length=256, num_iters=4, init_phase=phase_orig)
+    assert phase_gl.shape == phase_orig.shape
+
+
+def test_panns_architecture(device):
+    model = PANNsCNN14(
+        sample_rate=32000,
+        load_pretrained=False,
+        device=device,
+    )
+
+    wave = torch.randn(1, 32000, device=device)
+    out = model(wave, target_layer="conv_block4")
+
+    assert "clipwise_output" in out
+    assert out["clipwise_output"].shape == (1, 527)
+    assert out["clipwise_output"].min().item() >= 0.0
+    assert out["clipwise_output"].max().item() <= 1.0
+
+    assert "logits" in out
+    assert out["logits"].shape == (1, 527)
+
+    assert "embedding" in out
+    assert out["embedding"].shape == (1, 2048)
+
+    assert "target_activation" in out
+    assert out["target_activation"].shape[1] == 512
+
+    assert "stft_real" in out
+    assert "stft_imag" in out
+
+    assert model.get_class_index(0) == 0
+    if "Guitar" in model.labels.values():
+        idx = model.get_class_index("Guitar")
+        assert isinstance(idx, int)
+
+
+def test_audio_dream_engine_mini_run(device, dummy_wav, tmp_path):
+    engine = AudioDreamEngine(device=device)
+    out_dir = tmp_path / "audio_dream_native"
+
+    res_wav = engine.dream(
+        input_audio_path=dummy_wav,
+        output_dir=out_dir,
+        target_class=None,
+        layer="conv_block2",
+        num_steps=2,
+        load_pretrained=False,
+    )
+
+    assert res_wav.exists()
+    assert res_wav.stat().st_size > 0
+    assert (out_dir / "spectrogram_comparison.png").exists()
+    assert (out_dir / "summary.json").exists()
+
+
+def test_audio_dream_engine_target_class_mini_run(device, dummy_wav, tmp_path):
+    engine = AudioDreamEngine(device=device)
+    out_dir = tmp_path / "audio_dream_native_class"
+
+    res_wav = engine.dream(
+        input_audio_path=dummy_wav,
+        output_dir=out_dir,
+        target_class=0,
+        layer=None,
+        num_steps=2,
+        load_pretrained=False,
+    )
+
+    assert res_wav.exists()
+    assert res_wav.stat().st_size > 0
+    assert (out_dir / "spectrogram_comparison.png").exists()
+    assert (out_dir / "summary.json").exists()
+
+
+def test_audio_dream_engine_channel_mini_run(device, dummy_wav, tmp_path):
+    engine = AudioDreamEngine(device=device)
+    out_dir = tmp_path / "audio_dream_native_channel"
+
+    res_wav = engine.dream(
+        input_audio_path=dummy_wav,
+        output_dir=out_dir,
+        target_class=None,
+        layer="conv_block2",
+        channel=5,
+        num_steps=2,
+        load_pretrained=False,
+    )
+
+    assert res_wav.exists()
+    assert res_wav.stat().st_size > 0
+    assert (out_dir / "spectrogram_comparison.png").exists()
+    assert (out_dir / "summary.json").exists()
+    assert (out_dir / "dream_residual.wav").exists()
+
+
+def test_audio_dream_engine_init_noise_residual(device, dummy_wav, tmp_path):
+    engine = AudioDreamEngine(device=device)
+    out_dir = tmp_path / "audio_dream_native_noise"
+
+    res_wav = engine.dream(
+        input_audio_path=dummy_wav,
+        output_dir=out_dir,
+        target_class=None,
+        layer="conv_block2",
+        channel=2,
+        init_noise=True,
+        orig_mix=0.0,
+        num_steps=2,
+        load_pretrained=False,
+    )
+
+    assert res_wav.exists()
+    assert res_wav.stat().st_size > 0
+    assert (out_dir / "spectrogram_comparison.png").exists()
+    assert (out_dir / "summary.json").exists()
+    assert (out_dir / "dream_residual.wav").exists()
+    assert (out_dir / "dream_residual.wav").stat().st_size > 0
+
+
+def test_parse_f0():
+    assert abs(parse_f0("A2") - 110.0) < 1e-3
+    assert abs(parse_f0("A4") - 440.0) < 1e-3
+    assert abs(parse_f0("C3") - 130.813) < 1e-2
+    assert abs(parse_f0(220.0) - 220.0) < 1e-3
+    with pytest.raises(ValueError):
+        parse_f0("invalid_note")
+
+
+def test_build_spectral_mask():
+    device = torch.device("cpu")
+    samples = 32000
+    sr = 32000
+
+    mask_linear, meta_lin = build_spectral_mask(samples, sr, freq_scale="linear", device=device)
+    assert mask_linear.shape == (samples // 2 + 1,)
+    assert mask_linear.max().item() > 0.99
+    assert meta_lin["freq_scale"] == "linear"
+
+    mask_log, meta_log = build_spectral_mask(samples, sr, freq_scale="log", freq_cutoff=4000.0, device=device)
+    assert mask_log.shape == (samples // 2 + 1,)
+    assert mask_log.max().item() > 0.99
+    assert meta_log["freq_cutoff"] == 4000.0
+
+    mask_harm, meta_harm = build_spectral_mask(samples, sr, freq_scale="harmonic", f0="C3", device=device)
+    assert mask_harm.shape == (samples // 2 + 1,)
+    assert mask_harm.max().item() > 0.99
+    assert abs(meta_harm["f0"] - 130.813) < 1e-2
+
+
+def test_audio_dream_engine_freq_scales(device, dummy_wav, tmp_path):
+    engine = AudioDreamEngine(device=device)
+
+    for scale in ["log", "harmonic"]:
+        out_dir = tmp_path / f"audio_dream_{scale}"
+        res_wav = engine.dream(
+            input_audio_path=dummy_wav,
+            output_dir=out_dir,
+            target_class=None,
+            layer="conv_block2",
+            channel=1,
+            freq_scale=scale,
+            f0="A2",
+            num_steps=2,
+            load_pretrained=False,
+        )
+
+        assert res_wav.exists()
+        assert res_wav.stat().st_size > 0
+        assert (out_dir / "spectrogram_comparison.png").exists()
+        assert (out_dir / "summary.json").exists()
+        assert (out_dir / "dream_residual.wav").exists()
+
+
+def test_audio_dream_engine_phase_modes(device, dummy_wav, tmp_path):
+    engine = AudioDreamEngine(device=device)
+
+    for p_mode in ["hybrid", "griffin-lim"]:
+        out_dir = tmp_path / f"audio_dream_phase_{p_mode}"
+        res_wav = engine.dream(
+            input_audio_path=dummy_wav,
+            output_dir=out_dir,
+            target_class=None,
+            layer="conv_block2",
+            channel=1,
+            phase_mode=p_mode,
+            phase_weight=1.0,
+            num_steps=2,
+            load_pretrained=False,
+        )
+
+        assert res_wav.exists()
+        assert res_wav.stat().st_size > 0
+        assert (out_dir / "spectrogram_comparison.png").exists()
+        assert (out_dir / "summary.json").exists()
+        assert (out_dir / "dream_residual.wav").exists()
+
+
+def test_wavegram_architecture(device):
+    model = WavegramCNN14(
+        sample_rate=32000,
+        load_pretrained=False,
+        device=device,
+    )
+
+    wave = torch.randn(1, 32000, device=device)
+    # Test 1D raw waveform front-end layer
+    out_1d = model(wave, target_layer="pre_block2")
+    assert "clipwise_output" in out_1d
+    assert out_1d["clipwise_output"].shape == (1, 527)
+    assert "target_activation" in out_1d
+    assert out_1d["target_activation"].shape[1] == 128  # 128 channels
+
+    # Test 2D convolutional backbone layer
+    out_2d = model(wave, target_layer="conv_block3")
+    assert "target_activation" in out_2d
+    assert out_2d["target_activation"].shape[1] == 256  # 256 channels
+
+
+def test_wavegram_dream_engine_mini_run(device, dummy_wav, tmp_path):
+    engine = AudioDreamEngine(device=device)
+    out_dir = tmp_path / "audio_dream_wavegram_class"
+
+    res_wav = engine.dream(
+        input_audio_path=dummy_wav,
+        output_dir=out_dir,
+        model_type="wavegram",
+        target_class=0,
+        layer=None,
+        num_steps=2,
+        load_pretrained=False,
+    )
+
+    assert res_wav.exists()
+    assert res_wav.stat().st_size > 0
+    assert (out_dir / "spectrogram_comparison.png").exists()
+    assert (out_dir / "summary.json").exists()
+    assert (out_dir / "dream_residual.wav").exists()
+
+
+def test_wavegram_dream_layer_channel_mini_run(device, dummy_wav, tmp_path):
+    engine = AudioDreamEngine(device=device)
+    out_dir = tmp_path / "audio_dream_wavegram_channel"
+
+    # Test dreaming into 1D front-end layer channel
+    res_wav = engine.dream(
+        input_audio_path=dummy_wav,
+        output_dir=out_dir,
+        model_type="wavegram",
+        layer="pre_block1",
+        channel=4,
+        num_steps=2,
+        load_pretrained=False,
+    )
+
+    assert res_wav.exists()
+    assert res_wav.stat().st_size > 0
+    assert (out_dir / "spectrogram_comparison.png").exists()
+    assert (out_dir / "summary.json").exists()
+    assert (out_dir / "dream_residual.wav").exists()
+
+
+def test_audio_dream_engine_speed_varispeed(device, dummy_wav, tmp_path):
+    engine = AudioDreamEngine(device=device)
+
+    # Read original audio to check length
+    orig_data, orig_sr = sf.read(str(dummy_wav))
+    orig_len = len(orig_data)
+
+    for spd in [2.0, 0.5]:
+        out_dir = tmp_path / f"audio_dream_speed_{spd}"
+        res_wav = engine.dream(
+            input_audio_path=dummy_wav,
+            output_dir=out_dir,
+            target_class=None,
+            layer="conv_block2",
+            channel=0,
+            speed=spd,
+            num_steps=2,
+            load_pretrained=False,
+        )
+
+        assert res_wav.exists()
+        dreamed_data, dreamed_sr = sf.read(str(res_wav))
+        assert dreamed_sr == orig_sr
+        assert len(dreamed_data) == orig_len
+        assert (out_dir / "summary.json").exists()
+        assert (out_dir / "dream_residual.wav").exists()
+        res_data, _ = sf.read(str(out_dir / "dream_residual.wav"))
+        assert len(res_data) == orig_len
+
+    with pytest.raises(ValueError):
+        engine.dream(
+            input_audio_path=dummy_wav,
+            output_dir=tmp_path / "audio_dream_invalid_speed",
+            speed=0.0,
+        )
+
+
+def test_audio_dream_engine_layer_schedule(device, dummy_wav, tmp_path):
+    engine = AudioDreamEngine(device=device)
+
+    # 1. Comma-separated schedule on CNN14
+    out_dir1 = tmp_path / "audio_dream_sched_cnn14"
+    res1 = engine.dream(
+        input_audio_path=dummy_wav,
+        output_dir=out_dir1,
+        model_type="cnn14",
+        layer_schedule="conv_block1,conv_block2",
+        num_steps=4,
+        load_pretrained=False,
+    )
+    assert res1.exists()
+    with open(out_dir1 / "summary.json") as f:
+        summary1 = json.load(f)
+    assert summary1["layer_schedule"] == ["conv_block1", "conv_block2"]
+    assert len(summary1["target_schedule"]) == 2
+
+    # 2. List schedule mixing 1D frontend, 2D backbone, and class target on Wavegram
+    out_dir2 = tmp_path / "audio_dream_sched_wavegram"
+    res2 = engine.dream(
+        input_audio_path=dummy_wav,
+        output_dir=out_dir2,
+        model_type="wavegram",
+        layer_schedule=["pre_block1", "conv_block3", "class"],
+        target_class="Synthesizer",
+        num_steps=3,
+        load_pretrained=False,
+    )
+    assert res2.exists()
+    with open(out_dir2 / "summary.json") as f:
+        summary2 = json.load(f)
+    assert summary2["layer_schedule"] == ["pre_block1", "conv_block3", "class"]
+    assert summary2["target_schedule"] == ["pre_block1", "conv_block3", "class:Synthesizer"]
+
+    # 3. Comma-separated layer parameter behaves as schedule
+    out_dir3 = tmp_path / "audio_dream_layer_csv"
+    res3 = engine.dream(
+        input_audio_path=dummy_wav,
+        output_dir=out_dir3,
+        model_type="cnn14",
+        layer="conv_block1,conv_block3",
+        num_steps=2,
+        load_pretrained=False,
+    )
+    assert res3.exists()
+    with open(out_dir3 / "summary.json") as f:
+        summary3 = json.load(f)
+    assert summary3["layer_schedule"] == ["conv_block1", "conv_block3"]
+
+    # 4. Invalid layer name in schedule raises ValueError
+    with pytest.raises(ValueError, match="Unrecognized target 'non_existent_layer'"):
+        engine.dream(
+            input_audio_path=dummy_wav,
+            output_dir=tmp_path / "audio_dream_invalid_layer",
+            model_type="cnn14",
+            layer_schedule="conv_block1,non_existent_layer",
+            load_pretrained=False,
+        )
+
+
+def test_cli_layer_schedule_args():
+    from audiodream.cli import parse_args
+
+    args = parse_args(["-i", "dummy.wav", "--layers", "pre_block1,conv_block3,class", "--speed", "1.5"])
+    assert args.layer_schedule == "pre_block1,conv_block3,class"
+    assert args.speed == 1.5
+
+
+def test_load_audio(dummy_wav):
+    # Test WAV
+    data, sr = load_audio(dummy_wav)
+    assert sr == 44100
+    assert data.ndim == 2
+
+    # Test M4A decoding if test file exists
+    m4a_path = Path("source/eq_piano.m4a")
+    if m4a_path.exists():
+        m4a_data, m4a_sr = load_audio(m4a_path)
+        assert m4a_sr > 0
+        assert m4a_data.ndim == 2
+        assert len(m4a_data) > 0
+
+
+def test_audio_dream_engine_negative_speed(device, dummy_wav, tmp_path):
+    engine = AudioDreamEngine(device=device)
+    out_dir = tmp_path / "audio_dream_neg_speed"
+
+    # --speed -2 should be converted to 0.5x
+    res_wav = engine.dream(
+        input_audio_path=dummy_wav,
+        output_dir=out_dir,
+        speed=-2.0,
+        num_steps=2,
+        load_pretrained=False,
+    )
+    assert res_wav.exists()
+    with open(out_dir / "summary.json") as f:
+        summary = json.load(f)
+    assert summary["speed"] == -2.0
+    assert abs(summary["speed_factor"] - 0.5) < 1e-4
+
+
