@@ -22,14 +22,6 @@ def parse_args(args=None):
         required=True,
         help="Path to input audio file (WAV, MP3, FLAC, OGG, M4A, AAC, etc.)",
     )
-    # Legacy/compatibility flag (ignored, as visual mode is removed)
-    parser.add_argument(
-        "--mode",
-        "-m",
-        type=str,
-        default="native",
-        help=argparse.SUPPRESS,
-    )
     parser.add_argument(
         "--model",
         type=str,
@@ -47,7 +39,7 @@ def parse_args(args=None):
         "--layer",
         type=str,
         default=None,
-        help="PANNs convolutional block to maximize (e.g. 'conv_block1' through 'conv_block6')",
+        help="Target layer to maximize. Wavegram: 'pre_conv0', 'pre_block1'-'pre_block4', 'conv_block2'-'conv_block6', 'fc1'. CNN14: 'conv_block1'-'conv_block6', 'fc1'.",
     )
     parser.add_argument(
         "--layer-schedule",
@@ -78,7 +70,7 @@ def parse_args(args=None):
         "--f0",
         type=str,
         default="A2",
-        help="Fundamental frequency for harmonic scale, either in Hz (e.g. 110.0, 130.81) or note name (e.g. 'A2', 'C3', 'D4'). Default: 'A2' (110 Hz)",
+        help="Fundamental frequency for '--freq-scale harmonic', in Hz (e.g. 110.0, 130.81) or note name (e.g. 'A2', 'C3', 'D4'). Default: 'A2' (110 Hz)",
     )
     parser.add_argument(
         "--freq-cutoff",
@@ -108,8 +100,8 @@ def parse_args(args=None):
     parser.add_argument(
         "--lr",
         type=float,
-        default=0.005,
-        help="Optimizer learning rate (default: 0.005)",
+        default=None,
+        help="Optimizer learning rate (default: 0.001 for wavegram, 0.005 for cnn14)",
     )
     parser.add_argument(
         "--dream-weight",
@@ -167,20 +159,13 @@ def main(argv=None):
     print(f"Initializing AudioDream Engine on {device}...")
     engine = AudioDreamEngine(device=device)
 
-    target_layer = args.layer
-    if args.channel is not None and target_layer is None and args.layer_schedule is None:
-        target_layer = "conv_block3"
-    target_cls = args.target_class
-    if target_layer is None and target_cls is None and args.layer_schedule is None:
-        target_cls = "Synthesizer"
-
     wav_path = engine.dream(
         input_audio_path=args.input_audio,
         output_dir=args.out_dir,
         model_type=args.model,
         speed=args.speed,
-        target_class=target_cls,
-        layer=target_layer,
+        target_class=args.target_class,
+        layer=args.layer,
         layer_schedule=args.layer_schedule,
         channel=args.channel,
         freq_scale=args.freq_scale,

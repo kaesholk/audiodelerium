@@ -437,6 +437,49 @@ def test_cli_layer_schedule_args():
     args = parse_args(["-i", "dummy.wav", "--layers", "pre_block1,conv_block3,class", "--speed", "1.5"])
     assert args.layer_schedule == "pre_block1,conv_block3,class"
     assert args.speed == 1.5
+    assert args.lr is None
+    assert not hasattr(args, "mode")
+
+
+def test_target_precedence_and_channel_validation(device, dummy_wav, tmp_path):
+    engine = AudioDreamEngine(device=device)
+
+    # Channel without layer defaults consistently to pre_block2 on wavegram
+    res_wav = engine.dream(
+        input_audio_path=dummy_wav,
+        output_dir=tmp_path / "wg_ch_default",
+        model_type="wavegram",
+        channel=3,
+        num_steps=1,
+        load_pretrained=False,
+    )
+    with open(res_wav.parent / "summary.json") as f:
+        s = json.load(f)
+    assert s["target_layer"] == "pre_block2"
+    assert s["target_channel"] == 3
+
+    # Passing both target_class and layer raises ValueError instead of silently ignoring target_class
+    with pytest.raises(ValueError, match="target_class"):
+        engine.dream(
+            input_audio_path=dummy_wav,
+            output_dir=tmp_path / "conflict",
+            target_class="Cat",
+            layer="conv_block2",
+            num_steps=1,
+            load_pretrained=False,
+        )
+
+    # Out-of-bounds channel raises ValueError even in multi-stage schedules
+    with pytest.raises(ValueError, match="out of bounds"):
+        engine.dream(
+            input_audio_path=dummy_wav,
+            output_dir=tmp_path / "oob_sched",
+            model_type="cnn14",
+            layer_schedule="conv_block1,conv_block3",
+            channel=100,
+            num_steps=2,
+            load_pretrained=False,
+        )
 
 
 def test_load_audio(dummy_wav):

@@ -235,7 +235,7 @@ class AudioDreamEngine:
         self,
         input_audio_path: Union[str, Path],
         output_dir: Union[str, Path],
-        target_class: Optional[Union[str, int]] = "Synthesizer",
+        target_class: Optional[Union[str, int]] = None,
         layer: Optional[str] = None,
         layer_schedule: Optional[Union[List[str], str]] = None,
         channel: Optional[int] = None,
@@ -252,7 +252,6 @@ class AudioDreamEngine:
         orig_mix: float = 1.0,
         init_noise: bool = False,
         use_jitter: bool = True,
-        use_grad_filter: bool = True,
         num_steps: int = 30,
         lr: Optional[float] = None,
         load_pretrained: bool = True,
@@ -312,8 +311,17 @@ class AudioDreamEngine:
         if lr is None:
             lr = 0.001 if isinstance(panns, WavegramCNN14) else 0.005
 
-        # If channel specified without layer or schedule, default to mid-level layer
+        if channel is not None and channel < 0:
+            raise ValueError(f"Channel index must be non-negative, got {channel}")
+
+        if target_class is None and layer is None and layer_schedule is None and channel is None:
+            target_class = "Synthesizer"
+
         if channel is not None and layer is None and layer_schedule is None:
+            if target_class is not None:
+                raise ValueError(
+                    "Cannot specify both 'target_class' and 'channel' without a 'layer' or 'layer_schedule'."
+                )
             layer = "conv_block3" if isinstance(panns, PANNsCNN14) else "pre_block2"
 
         # Parse layer schedule / target progression
@@ -329,37 +337,19 @@ class AudioDreamEngine:
             raw_items = [layer.strip()]
         elif target_class is not None:
             raw_items = ["class"]
-        else:
-            raw_items = ["conv_block3" if isinstance(panns, PANNsCNN14) else "pre_block2"]
 
         if not raw_items:
             raise ValueError("No target layer, schedule, or class specified for dreaming.")
 
-        # Determine valid layer names for current model
-        if isinstance(panns, WavegramCNN14):
-            valid_layers = {
-                "pre_conv0",
-                "pre_block1",
-                "pre_block2",
-                "pre_block3",
-                "pre_block4",
-                "conv_block2",
-                "conv_block3",
-                "conv_block4",
-                "conv_block5",
-                "conv_block6",
-                "fc1",
-            }
-        else:
-            valid_layers = {
-                "conv_block1",
-                "conv_block2",
-                "conv_block3",
-                "conv_block4",
-                "conv_block5",
-                "conv_block6",
-                "fc1",
-            }
+        if target_class is not None and (layer is not None or layer_schedule is not None):
+            has_class_stage = any(item.lower() in ("class", "target_class") for item in raw_items)
+            if not has_class_stage:
+                raise ValueError(
+                    "Cannot specify 'target_class' alongside 'layer' or a 'layer_schedule' that lacks a 'class' stage. "
+                    "Include 'class' in layer_schedule or omit 'target_class'."
+                )
+
+        valid_layers = set(panns.VALID_LAYERS)
 
         parsed_schedule: List[Dict[str, Any]] = []
         default_cls_target = target_class if target_class is not None else "Synthesizer"
@@ -400,6 +390,9 @@ class AudioDreamEngine:
                         f"Valid options for {panns.__class__.__name__} are: "
                         f"{sorted(list(valid_layers))}, 'class', or an AudioSet class name/id."
                     )
+
+        if channel is not None and not any(s["type"] == "layer" for s in parsed_schedule):
+            raise ValueError("Cannot specify 'channel' when targeting only AudioSet classes.")
 
         primary_class_name = next(
             (s["class_name"] for s in parsed_schedule if s["type"] == "class"), None
@@ -508,20 +501,15 @@ class AudioDreamEngine:
                     act = out["target_activation"]
                     if channel is not None:
                         num_channels = act.shape[1]
-                        if len(parsed_schedule) == 1 and not (0 <= channel < num_channels):
+                        if not (0 <= channel < num_channels):
                             raise ValueError(
                                 f"Channel index {channel} out of bounds for layer '{active_layer}' "
                                 f"(has {num_channels} channels, valid range: 0-{num_channels - 1})"
                             )
-                        if 0 <= channel < num_channels:
-                            chan_act = act[:, channel, ...]
-                            loss_layer = -chan_act.pow(2).mean() * 0.1
-                            loss_components.append(loss_layer)
-                            metrics["chan_energy"] = f"{chan_act.pow(2).mean().item():.2f}"
-                        else:
-                            loss_layer = -act.pow(2).mean() * 0.1
-                            loss_components.append(loss_layer)
-                            metrics["energy"] = f"{act.pow(2).mean().item():.2f}"
+                        chan_act = act[:, channel, ...]
+                        loss_layer = -chan_act.pow(2).mean() * 0.1
+                        loss_components.append(loss_layer)
+                        metrics["chan_energy"] = f"{chan_act.pow(2).mean().item():.2f}"
                     else:
                         loss_layer = -act.pow(2).mean() * 0.1
                         loss_components.append(loss_layer)
@@ -648,11 +636,11 @@ class AudioDreamEngine:
         output_plot = output_dir / "spectrogram_comparison.png"
         if len(parsed_schedule) > 1:
             sched_str = " -> ".join([s["display"] for s in parsed_schedule])
-            plot_title = f"Mode 2 Audio DeepDream ({model_name_str} Schedule: {sched_str} [{freq_scale}])"
+            plot_title = f"Audio DeepDream ({model_name_str} Schedule: {sched_str} [{freq_scale}])"
         else:
             s0 = parsed_schedule[0]
             target_str = f"[{s0['class_idx']}] {s0['class_name']}" if s0["type"] == "class" else s0["layer_name"]
-            plot_title = f"Mode 2 Audio DeepDream ({model_name_str}: {target_str} [{freq_scale}])"
+            plot_title = f"Audio DeepDream ({model_name_str}: {target_str} [{freq_scale}])"
         plot_spectrogram_comparison(
             orig_waveform=carrier_np,
             dreamed_waveform=dreamed_wave_np,
@@ -692,6 +680,3 @@ class AudioDreamEngine:
             json.dump(summary, f, indent=2)
 
         return output_wav
-
-    # Backward-compatible alias
-    dream_audio_native = dream
