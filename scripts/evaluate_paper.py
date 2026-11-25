@@ -61,23 +61,23 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def ensure_reference_noise_wav(path: Path, duration_s: float = 4.0, sr: int = 32000, seed: int = 0) -> Path:
+def ensure_reference_noise_wav(path: Path, duration_s: float = 1.5, sr: int = 32000, seed: int = 0) -> Path:
     """Creates a deterministic reference WAV used solely to establish duration & sample rate."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.exists():
+    samples = int(round(duration_s * sr))
+    if not path.exists() or sf.info(str(path)).frames != samples:
         rng = np.random.default_rng(seed)
-        samples = int(round(duration_s * sr))
         noise = (rng.standard_normal(samples) * 0.05).astype(np.float32)
         sf.write(str(path), noise, sr, subtype="PCM_16")
     return path
 
 
-def ensure_musical_excerpt_wav(src_path: Path, dest_path: Path, max_duration_s: float = 4.0) -> Path:
+def ensure_musical_excerpt_wav(src_path: Path, dest_path: Path, max_duration_s: float = 1.5) -> Path:
     """Extracts a deterministic prefix excerpt from a musical source file so evaluation duration matches white noise."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    if not dest_path.exists():
-        data, sr = load_audio(src_path)
-        max_samples = max(1, int(round(max_duration_s * sr)))
+    data, sr = load_audio(src_path)
+    max_samples = min(len(data), max(1, int(round(max_duration_s * sr))))
+    if not dest_path.exists() or sf.info(str(dest_path)).frames != max_samples:
         excerpt = data[:max_samples].astype(np.float32)
         sf.write(str(dest_path), excerpt, sr, subtype="PCM_16")
     return dest_path
@@ -1116,7 +1116,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--seeds", type=int, nargs="+", default=[42, 43, 44],
         help="Random seeds for repeated white-noise runs.",
     )
-    parser.add_argument("--duration", type=float, default=4.0, help="Noise probe duration in seconds (default: 4.0).")
+    parser.add_argument("--duration", type=float, default=1.5, help="Noise probe duration in seconds (default: 1.5).")
     parser.add_argument("--steps", type=int, default=30, help="Optimization steps for single-target runs (default: 30).")
     parser.add_argument(
         "--schedule-steps", type=int, default=48,
@@ -1141,7 +1141,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--device", type=str, default=None, help="Device ('cuda', 'cpu', or auto).")
     parser.add_argument("--overwrite", action="store_true", help="Re-run even if dreamed_audio.wav already exists.")
     parser.add_argument("--figures-only", action="store_true", help="Skip optimization and build metrics/figures from existing runs.")
-    parser.add_argument("--quick", action="store_true", help="Fast smoke preset (1 seed, 2.0s audio, 12 steps, 6 channels).")
+    parser.add_argument("--quick", action="store_true", help="Fast smoke preset (1 seed, 1.0s audio, 12 steps, 6 channels).")
     return parser.parse_args(argv)
 
 
@@ -1149,7 +1149,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     args = parse_args(argv)
     if args.quick:
         args.seeds = [42]
-        args.duration = 2.0
+        args.duration = 1.0
         args.steps = 12
         args.schedule_steps = 12
         args.channels = [0, 16, 32, 64, 96, 128]
