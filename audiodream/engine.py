@@ -3,6 +3,7 @@ Audio DeepDream Engine:
 Audio-Native Neural Synthesis & Activation Maximization via PANNs AudioSet CNN14.
 """
 
+from fractions import Fraction
 import io
 import json
 from pathlib import Path
@@ -86,12 +87,19 @@ def parse_f0(f0: Union[str, float, int]) -> float:
     Uses standard A4 = 440 Hz tuning.
     """
     if isinstance(f0, (int, float)):
-        return float(f0)
+        val = float(f0)
+        if val <= 0.0:
+            raise ValueError(f"Fundamental frequency must be positive, got {f0}")
+        return val
 
     try:
-        return float(f0)
-    except ValueError:
-        pass
+        val = float(f0)
+        if val <= 0.0:
+            raise ValueError(f"Fundamental frequency must be positive, got {f0}")
+        return val
+    except ValueError as e:
+        if "must be positive" in str(e):
+            raise
 
     note_names = {
         "C": 0, "C#": 1, "DB": 1,
@@ -141,6 +149,12 @@ def build_spectral_mask(
     if scale == "harmonic":
         f0_val = parse_f0(f0)
         cutoff = 5000.0 if freq_cutoff is None else float(freq_cutoff)
+        if cutoff <= 0.0:
+            raise ValueError(f"freq_cutoff must be positive, got {cutoff}")
+        if f0_val >= sample_rate / 2:
+            raise ValueError(f"f0 ({f0_val:.2f} Hz) must be below Nyquist ({sample_rate / 2:.0f} Hz).")
+        if cutoff < f0_val:
+            raise ValueError(f"freq_cutoff ({cutoff} Hz) must be >= f0 ({f0_val:.2f} Hz) for harmonic scale.")
         meta["f0"] = f0_val
         meta["freq_cutoff"] = cutoff
         sigma = max(2.0, min(6.0, 0.035 * f0_val))
@@ -159,6 +173,8 @@ def build_spectral_mask(
 
     elif scale == "log":
         cutoff = 4500.0 if freq_cutoff is None else float(freq_cutoff)
+        if cutoff <= 0.0:
+            raise ValueError(f"freq_cutoff must be positive, got {cutoff}")
         meta["freq_cutoff"] = cutoff
         tilt = 1.0 / (torch.clamp(freqs, min=60.0) / 200.0) ** 0.75
         shelf = torch.sigmoid((cutoff - freqs) / (cutoff * 0.08 + 50.0))
@@ -168,6 +184,8 @@ def build_spectral_mask(
 
     elif scale == "linear":
         cutoff = 8000.0 if freq_cutoff is None else float(freq_cutoff)
+        if cutoff <= 0.0:
+            raise ValueError(f"freq_cutoff must be positive, got {cutoff}")
         meta["freq_cutoff"] = cutoff
         shelf = torch.sigmoid((cutoff - freqs) / (cutoff * 0.08 + 50.0))
         mask = shelf / (shelf.max() + 1e-8)
@@ -229,23 +247,30 @@ class AudioDreamEngine:
         orig_waveform_np = audio_data.copy()
         orig_samples = orig_waveform_np.shape[0]
 
-        # Varispeed scale factor: > 1.0 speeds up, < 1.0 slows down (negative values like -3 interpreted as 3x slower, i.e. 1/3)
+        # Varispeed scale factor: > 1.0 speeds up, < 1.0 slows down (negative values <= -1.0 like -3 mean 1/3)
         speed_val = float(speed)
         if speed_val == 0.0:
             raise ValueError(f"Speed factor cannot be zero, got {speed}")
+        elif -1.0 < speed_val < 0.0:
+            raise ValueError(
+                f"Negative speed shorthand must be <= -1.0 (e.g. -2 for 0.5x), got {speed}. "
+                "Use positive values < 1.0 directly."
+            )
         elif speed_val < 0.0:
             speed_factor = 1.0 / abs(speed_val)
         else:
             speed_factor = speed_val
 
-        # Resample to 32 kHz for PANNs: wave_t has shape (channels, samples)
-        # Using varispeed: speed_factor > 1 compresses duration; speed_factor < 1 expands duration.
+        # Resample to 32 kHz using a denominator-bounded rational ratio to avoid coprime polyphase stalls
         target_sr = 32000
         wave_t = torch.from_numpy(audio_data.T.astype(np.float32)).to(self.device)
-        f_in = int(round(orig_sr * speed_factor))
-        f_out = target_sr
-        if f_in != f_out:
-            wave_32k = aF.resample(wave_t, orig_freq=f_in, new_freq=f_out)
+        ratio = target_sr / (orig_sr * speed_factor)
+        resample_frac = Fraction(ratio).limit_denominator(512)
+        up_freq, down_freq = resample_frac.numerator, resample_frac.denominator
+        if up_freq == 0 or down_freq == 0:
+            raise ValueError(f"Speed factor {speed} is out of valid resampling range for {orig_sr} Hz audio.")
+        if up_freq != down_freq:
+            wave_32k = aF.resample(wave_t, orig_freq=down_freq, new_freq=up_freq)
         else:
             wave_32k = wave_t
 
@@ -359,6 +384,14 @@ class AudioDreamEngine:
         primary_layer = next(
             (s["layer_name"] for s in parsed_schedule if s["type"] == "layer"), None
         )
+
+        if num_steps < 1:
+            raise ValueError(f"num_steps must be >= 1, got {num_steps}")
+        if num_steps < len(parsed_schedule):
+            raise ValueError(
+                f"num_steps ({num_steps}) must be >= number of schedule stages ({len(parsed_schedule)}) "
+                "so every stage executes at least once."
+            )
 
         seed_32k = torch.randn_like(wave_32k) * 0.05 if init_noise else wave_32k.clone()
         param = nn.Parameter(seed_32k.clone())
@@ -527,9 +560,9 @@ class AudioDreamEngine:
 
         # Resample back to original sample rate and duration (inverse varispeed restoration)
         with torch.no_grad():
-            if f_in != f_out:
-                dreamed_wave = aF.resample(param.detach(), orig_freq=f_out, new_freq=f_in)
-                seed_wave = aF.resample(seed_32k, orig_freq=f_out, new_freq=f_in)
+            if up_freq != down_freq:
+                dreamed_wave = aF.resample(param.detach(), orig_freq=up_freq, new_freq=down_freq)
+                seed_wave = aF.resample(seed_32k, orig_freq=up_freq, new_freq=down_freq)
             else:
                 dreamed_wave = param.detach()
                 seed_wave = seed_32k

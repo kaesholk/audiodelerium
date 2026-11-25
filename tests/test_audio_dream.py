@@ -179,6 +179,10 @@ def test_parse_f0():
     assert abs(parse_f0(220.0) - 220.0) < 1e-3
     with pytest.raises(ValueError):
         parse_f0("invalid_note")
+    with pytest.raises(ValueError):
+        parse_f0(0.0)
+    with pytest.raises(ValueError):
+        parse_f0("-110")
 
 
 def test_build_spectral_mask():
@@ -200,6 +204,11 @@ def test_build_spectral_mask():
     assert mask_harm.shape == (samples // 2 + 1,)
     assert mask_harm.max().item() > 0.99
     assert abs(meta_harm["f0"] - 130.813) < 1e-2
+
+    with pytest.raises(ValueError):
+        build_spectral_mask(samples, sr, freq_scale="harmonic", f0=440.0, freq_cutoff=200.0, device=device)
+    with pytest.raises(ValueError):
+        build_spectral_mask(samples, sr, freq_scale="linear", freq_cutoff=-10.0, device=device)
 
 
 def test_audio_dream_engine_freq_scales(device, dummy_wav, tmp_path):
@@ -453,5 +462,35 @@ def test_audio_dream_engine_negative_speed(device, dummy_wav, tmp_path):
         summary = json.load(f)
     assert summary["speed"] == -2.0
     assert abs(summary["speed_factor"] - 0.5) < 1e-4
+
+
+def test_coprime_varispeed_and_bounds(device, dummy_wav, tmp_path):
+    engine = AudioDreamEngine(device=device)
+
+    # Decimal speed that previously caused coprime polyphase hang (44100 * 1.33 vs 32000)
+    res_wav = engine.dream(
+        input_audio_path=dummy_wav,
+        output_dir=tmp_path / "coprime_speed",
+        layer="conv_block2",
+        speed=1.33,
+        num_steps=1,
+        load_pretrained=False,
+    )
+    assert res_wav.exists()
+    data, sr = sf.read(str(res_wav))
+    assert sr == 44100
+    assert len(data) == 44100
+
+    with pytest.raises(ValueError, match="Negative speed shorthand"):
+        engine.dream(input_audio_path=dummy_wav, output_dir=tmp_path / "bad_neg", speed=-0.5, load_pretrained=False)
+
+    with pytest.raises(ValueError, match="num_steps"):
+        engine.dream(
+            input_audio_path=dummy_wav,
+            output_dir=tmp_path / "bad_steps",
+            layer_schedule="conv_block2,conv_block3,conv_block4",
+            num_steps=2,
+            load_pretrained=False,
+        )
 
 
