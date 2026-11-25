@@ -10,11 +10,10 @@ import soundfile as sf
 import torch
 
 from audiodream.engine import AudioDreamEngine, build_spectral_mask, load_audio, parse_f0
-from audiodream.panns import PANNsCNN14, WavegramCNN14, load_model
+from audiodream.panns import PANNsCNN14, WavegramCNN14
 from audiodream.spectrogram import (
     audio_to_stft,
     griffin_lim_refine,
-    plot_spectrogram_comparison,
     stft_to_audio,
 )
 

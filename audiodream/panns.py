@@ -5,10 +5,10 @@ sound event targeting, and acoustic layer energy maximization.
 """
 
 import csv
+import math
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, Optional, Tuple, Union
 import urllib.request
-import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -86,8 +86,8 @@ class STFT(nn.Module):
         window = torch.hann_window(self.n_fft, periodic=True)
         t = torch.arange(self.n_fft).float()
         k = torch.arange(self.n_fft // 2 + 1).unsqueeze(1).float()
-        real = torch.cos(2 * np.pi * k * t / self.n_fft) * window
-        imag = -torch.sin(2 * np.pi * k * t / self.n_fft) * window
+        real = torch.cos(2 * math.pi * k * t / self.n_fft) * window
+        imag = -torch.sin(2 * math.pi * k * t / self.n_fft) * window
         self.conv_real.weight.data = real.unsqueeze(1)
         self.conv_imag.weight.data = imag.unsqueeze(1)
         for p in self.parameters():
@@ -259,18 +259,78 @@ class _AudioSetBaseModel(nn.Module):
                 return target
             raise ValueError(f"Class index {target} out of range (0-{self.classes_num-1})")
 
-        # String search (case-insensitive)
         target_lower = str(target).strip().lower()
-        # 1. Exact match
         for idx, name in self.labels.items():
             if name.lower() == target_lower:
                 return idx
-        # 2. Substring match
         for idx, name in self.labels.items():
             if target_lower in name.lower():
                 return idx
 
         raise ValueError(f"Could not find AudioSet class matching '{target}'")
+
+    def _load_checkpoint(self, url: str, filename: str, desc: str, model_label: str) -> None:
+        """Downloads and loads pretrained Zenodo weights into matching PyTorch layers."""
+        ckpt_path = _get_cache_dir() / filename
+        if not ckpt_path.exists():
+            _download_file(url, ckpt_path, desc)
+
+        if ckpt_path.exists() and ckpt_path.stat().st_size > 1000000:
+            try:
+                ckpt = torch.load(str(ckpt_path), map_location="cpu")
+                state_dict = ckpt["model"] if "model" in ckpt else ckpt
+                model_state = self.state_dict()
+                filtered = {
+                    k: v for k, v in state_dict.items()
+                    if k in model_state and v.shape == model_state[k].shape
+                }
+                self.load_state_dict(filtered, strict=False)
+                print(f"Loaded {len(filtered)} layers into {model_label} successfully.")
+            except Exception as e:
+                print(f"Warning: Failed to load {model_label} checkpoint: {e}")
+
+    def _freeze_on_device(self, device: torch.device) -> None:
+        self.to(device).eval()
+        for p in self.parameters():
+            p.requires_grad = False
+
+    @staticmethod
+    def _prepare_waveform(waveform: torch.Tensor) -> torch.Tensor:
+        if waveform.dim() == 1:
+            waveform = waveform.unsqueeze(0)
+        elif waveform.dim() == 3 and waveform.shape[1] > 1:
+            waveform = waveform.mean(dim=1)
+        elif waveform.dim() == 3 and waveform.shape[1] == 1:
+            waveform = waveform.squeeze(1)
+        return waveform.unsqueeze(1)
+
+    def _finalize_output(
+        self,
+        x: torch.Tensor,
+        activations: Dict[str, torch.Tensor],
+        target_layer: Optional[str] = None,
+        extra_outputs: Optional[Dict[str, torch.Tensor]] = None,
+    ) -> Dict[str, torch.Tensor]:
+        x = torch.mean(x, dim=3)
+        x1, _ = torch.max(x, dim=2)
+        x2 = torch.mean(x, dim=2)
+        pooled = x1 + x2
+
+        h1 = F.relu_(self.fc1(pooled))
+        activations["fc1"] = h1
+        logits = self.fc_audioset(h1)
+
+        output = {
+            "clipwise_output": torch.sigmoid(logits),
+            "logits": logits,
+            "embedding": h1,
+            "activations": activations,
+        }
+        if extra_outputs:
+            output.update(extra_outputs)
+        if target_layer and target_layer in activations:
+            output["target_activation"] = activations[target_layer]
+        return output
 
 
 class PANNsCNN14(_AudioSetBaseModel):
@@ -294,7 +354,6 @@ class PANNsCNN14(_AudioSetBaseModel):
         super().__init__(sample_rate=sample_rate, classes_num=classes_num)
         self.device = device
 
-        # Audio feature extraction frontend
         self.spectrogram_extractor = Spectrogram(n_fft=n_fft, hop_length=hop_length)
         self.logmel_extractor = LogmelFilterBank(
             sample_rate=sample_rate,
@@ -317,31 +376,14 @@ class PANNsCNN14(_AudioSetBaseModel):
         self.fc_audioset = nn.Linear(2048, classes_num, bias=True)
 
         if load_pretrained:
-            self._load_weights()
+            self._load_checkpoint(
+                PANNS_ZENODO_URL,
+                "Cnn14_mAP=0.431.pth",
+                "Cnn14_mAP=0.431.pth (~312 MB)",
+                "PANNs CNN14",
+            )
 
-        self.to(device).eval()
-        for p in self.parameters():
-            p.requires_grad = False
-
-    def _load_weights(self) -> None:
-        """Downloads and loads pretrained Zenodo weights into matching PyTorch layers."""
-        cache_dir = _get_cache_dir()
-        ckpt_path = cache_dir / "Cnn14_mAP=0.431.pth"
-
-        if not ckpt_path.exists():
-            _download_file(PANNS_ZENODO_URL, ckpt_path, "Cnn14_mAP=0.431.pth (~312 MB)")
-
-        if ckpt_path.exists() and ckpt_path.stat().st_size > 1000000:
-            try:
-                ckpt = torch.load(str(ckpt_path), map_location="cpu")
-                state_dict = ckpt["model"] if "model" in ckpt else ckpt
-
-                model_state = self.state_dict()
-                filtered = {k: v for k, v in state_dict.items() if k in model_state and v.shape == model_state[k].shape}
-                self.load_state_dict(filtered, strict=False)
-                print(f"Loaded {len(filtered)} layers into PANNs CNN14 successfully.")
-            except Exception as e:
-                print(f"Warning: Failed to load PANNs checkpoint: {e}")
+        self._freeze_on_device(device)
 
     def forward(
         self,
@@ -357,62 +399,32 @@ class PANNsCNN14(_AudioSetBaseModel):
           activations: dict of tapped feature maps
           target_activation: (optional) tapped feature map if target_layer specified
         """
-        if waveform.dim() == 1:
-            waveform = waveform.unsqueeze(0)
-        elif waveform.dim() == 3 and waveform.shape[1] > 1:
-            waveform = waveform.mean(dim=1)  # Mono downmix
-        elif waveform.dim() == 3 and waveform.shape[1] == 1:
-            waveform = waveform.squeeze(1)
-
-        # 1. Feature extraction: Waveform -> Spectrogram -> Log-Mel (B, 1, T, 64)
-        x_in = waveform.unsqueeze(1)  # (batch, 1, samples)
+        x_in = self._prepare_waveform(waveform)
         stft_real, stft_imag = self.spectrogram_extractor.stft(x_in)
         spec = stft_real ** 2 + stft_imag ** 2
         x = self.logmel_extractor(spec)
 
         # Batch norm over mel dimension
-        x = x.transpose(1, 3)  # (B, 64, T, 1)
-        x = self.bn0(x)
-        x = x.transpose(1, 3)  # (B, 1, T, 64)
+        x = self.bn0(x.transpose(1, 3)).transpose(1, 3)
 
-        # 2. Convolutional Backbone
         activations = {}
-        x = self.conv_block1(x, pool_size=(2, 2))
-        activations["conv_block1"] = x
-        x = self.conv_block2(x, pool_size=(2, 2))
-        activations["conv_block2"] = x
-        x = self.conv_block3(x, pool_size=(2, 2))
-        activations["conv_block3"] = x
-        x = self.conv_block4(x, pool_size=(2, 2))
-        activations["conv_block4"] = x
-        x = self.conv_block5(x, pool_size=(2, 2))
-        activations["conv_block5"] = x
-        x = self.conv_block6(x, pool_size=(2, 2))
-        activations["conv_block6"] = x
+        for name, block in (
+            ("conv_block1", self.conv_block1),
+            ("conv_block2", self.conv_block2),
+            ("conv_block3", self.conv_block3),
+            ("conv_block4", self.conv_block4),
+            ("conv_block5", self.conv_block5),
+            ("conv_block6", self.conv_block6),
+        ):
+            x = block(x, pool_size=(2, 2))
+            activations[name] = x
 
-        # 3. Global Pooling and Heads
-        x = torch.mean(x, dim=3)  # (B, 2048, T)
-        x1, _ = torch.max(x, dim=2)
-        x2 = torch.mean(x, dim=2)
-        pooled = x1 + x2
-
-        h1 = F.relu_(self.fc1(pooled))
-        activations["fc1"] = h1
-        logits = self.fc_audioset(h1)
-        clipwise_output = torch.sigmoid(logits)
-
-        output = {
-            "clipwise_output": clipwise_output,
-            "logits": logits,
-            "embedding": h1,
-            "activations": activations,
-            "stft_real": stft_real,
-            "stft_imag": stft_imag,
-        }
-        if target_layer and target_layer in activations:
-            output["target_activation"] = activations[target_layer]
-
-        return output
+        return self._finalize_output(
+            x,
+            activations,
+            target_layer=target_layer,
+            extra_outputs={"stft_real": stft_real, "stft_imag": stft_imag},
+        )
 
 
 class WavegramCNN14(_AudioSetBaseModel):
@@ -440,9 +452,10 @@ class WavegramCNN14(_AudioSetBaseModel):
         self.pre_block3 = ConvPreWavBlock(128, 128)
         self.pre_block4 = ConvBlock(in_channels=4, out_channels=64)
 
-        # 2D CNN backbone
+        # Retained for state_dict parity with the official Wavegram_Cnn14 checkpoint (unused in forward)
         self.bn0 = nn.BatchNorm2d(64)
         self.conv_block1 = ConvBlock(in_channels=1, out_channels=64)
+
         self.conv_block2 = ConvBlock(in_channels=64, out_channels=128)
         self.conv_block3 = ConvBlock(in_channels=128, out_channels=256)
         self.conv_block4 = ConvBlock(in_channels=256, out_channels=512)
@@ -453,31 +466,14 @@ class WavegramCNN14(_AudioSetBaseModel):
         self.fc_audioset = nn.Linear(2048, classes_num, bias=True)
 
         if load_pretrained:
-            self._load_weights()
+            self._load_checkpoint(
+                WAVEGRAM_ZENODO_URL,
+                "Wavegram_Cnn14_mAP=0.389.pth",
+                "Wavegram_Cnn14_mAP=0.389.pth (~309 MB)",
+                "PANNs Wavegram-CNN14",
+            )
 
-        self.to(device).eval()
-        for p in self.parameters():
-            p.requires_grad = False
-
-    def _load_weights(self) -> None:
-        """Downloads and loads pretrained Zenodo weights into matching PyTorch layers."""
-        cache_dir = _get_cache_dir()
-        ckpt_path = cache_dir / "Wavegram_Cnn14_mAP=0.389.pth"
-
-        if not ckpt_path.exists():
-            _download_file(WAVEGRAM_ZENODO_URL, ckpt_path, "Wavegram_Cnn14_mAP=0.389.pth (~309 MB)")
-
-        if ckpt_path.exists() and ckpt_path.stat().st_size > 1000000:
-            try:
-                ckpt = torch.load(str(ckpt_path), map_location="cpu")
-                state_dict = ckpt["model"] if "model" in ckpt else ckpt
-
-                model_state = self.state_dict()
-                filtered = {k: v for k, v in state_dict.items() if k in model_state and v.shape == model_state[k].shape}
-                self.load_state_dict(filtered, strict=False)
-                print(f"Loaded {len(filtered)} layers into PANNs Wavegram-CNN14 successfully.")
-            except Exception as e:
-                print(f"Warning: Failed to load Wavegram-CNN14 checkpoint: {e}")
+        self._freeze_on_device(device)
 
     def forward(
         self,
@@ -493,14 +489,7 @@ class WavegramCNN14(_AudioSetBaseModel):
           activations: dict of tapped feature maps
           target_activation: (optional) tapped feature map if target_layer specified
         """
-        if waveform.dim() == 1:
-            waveform = waveform.unsqueeze(0)
-        elif waveform.dim() == 3 and waveform.shape[1] > 1:
-            waveform = waveform.mean(dim=1)  # Mono downmix
-        elif waveform.dim() == 3 and waveform.shape[1] == 1:
-            waveform = waveform.squeeze(1)
-
-        x_in = waveform.unsqueeze(1)  # (batch, 1, samples)
+        x_in = self._prepare_waveform(waveform)
         activations = {}
 
         # 1. 1D Raw Waveform Frontend
@@ -520,38 +509,17 @@ class WavegramCNN14(_AudioSetBaseModel):
 
         # 3. 2D CNN Backbone
         x = a4
-        x = self.conv_block2(x, pool_size=(2, 2))
-        activations["conv_block2"] = x
-        x = self.conv_block3(x, pool_size=(2, 2))
-        activations["conv_block3"] = x
-        x = self.conv_block4(x, pool_size=(2, 2))
-        activations["conv_block4"] = x
-        x = self.conv_block5(x, pool_size=(2, 2))
-        activations["conv_block5"] = x
-        x = self.conv_block6(x, pool_size=(1, 1))
-        activations["conv_block6"] = x
+        for name, block, pool in (
+            ("conv_block2", self.conv_block2, (2, 2)),
+            ("conv_block3", self.conv_block3, (2, 2)),
+            ("conv_block4", self.conv_block4, (2, 2)),
+            ("conv_block5", self.conv_block5, (2, 2)),
+            ("conv_block6", self.conv_block6, (1, 1)),
+        ):
+            x = block(x, pool_size=pool)
+            activations[name] = x
 
-        # 4. Global Pooling and Heads
-        x = torch.mean(x, dim=3)  # (B, 2048, T)
-        x1, _ = torch.max(x, dim=2)
-        x2 = torch.mean(x, dim=2)
-        pooled = x1 + x2
-
-        h1 = F.relu_(self.fc1(pooled))
-        activations["fc1"] = h1
-        logits = self.fc_audioset(h1)
-        clipwise_output = torch.sigmoid(logits)
-
-        output = {
-            "clipwise_output": clipwise_output,
-            "logits": logits,
-            "embedding": h1,
-            "activations": activations,
-        }
-        if target_layer and target_layer in activations:
-            output["target_activation"] = activations[target_layer]
-
-        return output
+        return self._finalize_output(x, activations, target_layer=target_layer)
 
 
 def load_model(

@@ -41,6 +41,7 @@ import numpy as np
 from scipy import signal
 import soundfile as sf
 import torch
+import torchaudio.functional as aF
 
 from audiodream.engine import AudioDreamEngine, load_audio
 from audiodream.panns import load_model
@@ -197,7 +198,6 @@ def compute_audio_descriptors(wav_path: Path, target_sr: int = 32000) -> Dict[st
         mod_slow_ratio = mod_mid_ratio = mod_fast_ratio = 0.0
 
     # 11. Inter-frame Phase Coherence Error (matches engine.py PANNs STFT convention n_fft=1024, hop=320)
-    # Resample-free if sr==32000; scale bin advance otherwise
     n_fft_p, hop_p = 1024, 320
     if len(x) >= n_fft_p + hop_p:
         win_p = np.hanning(n_fft_p)
@@ -256,7 +256,6 @@ def compute_panns_embeddings(
         mono = data.mean(axis=1) if data.ndim > 1 else data
         t = torch.from_numpy(mono.astype(np.float32)).unsqueeze(0).to(device)
         if sr != 32000:
-            import torchaudio.functional as aF
             t = aF.resample(t, orig_freq=sr, new_freq=32000)
         out = model(t)
         embs.append(out["embedding"].squeeze(0).cpu().numpy())
@@ -345,10 +344,9 @@ def build_experiment_jobs(
                     })
 
     if "channels" in suites:
-        # Use single primary seed across all channels to map the channel space,
-        # plus multiple seeds on a subset? Running all seeds gives error bars too.
+        # Use single primary seed across all channels to map the channel space
         for ch in channels:
-            for seed in seeds[:1]:  # Fast channel sweep on primary seed
+            for seed in seeds[:1]:
                 jobs.append({
                     "suite": "channels",
                     "condition": f"wavegram:{channel_layer}:ch{ch}",
@@ -625,6 +623,24 @@ def _plot_spec_and_psd(
         ax_psd.grid(True, alpha=0.25)
 
 
+def _aggregate_metric_stats(
+    rows: List[Dict[str, Any]],
+    metric_keys: List[str],
+    round_digits: Optional[int] = None,
+) -> Dict[str, float]:
+    agg: Dict[str, float] = {}
+    for mk in metric_keys:
+        vals = [float(r[mk]) for r in rows]
+        mean_val = float(np.mean(vals))
+        std_val = float(np.std(vals))
+        if round_digits is not None:
+            mean_val = round(mean_val, round_digits)
+            std_val = round(std_val, round_digits)
+        agg[f"{mk}_mean"] = mean_val
+        agg[f"{mk}_std"] = std_val
+    return agg
+
+
 def _group_stats(records: List[Dict[str, Any]], suite: str, order: List[str]) -> List[Dict[str, Any]]:
     by_cond: Dict[str, List[Dict[str, Any]]] = {}
     for r in records:
@@ -636,21 +652,17 @@ def _group_stats(records: List[Dict[str, Any]], suite: str, order: List[str]) ->
         rows = by_cond.get(cond, [])
         if not rows:
             continue
-        entry: Dict[str, Any] = {
-            "condition": cond,
-            "label": rows[0]["label"],
-            "n_seeds": len(rows),
-            "rep_wav": rows[0]["wav_path"],
-        }
         metric_keys = [
             k for k, v in rows[0].items()
             if isinstance(v, (int, float)) and k not in ("seed",)
         ]
-        for mk in metric_keys:
-            vals = [float(r[mk]) for r in rows]
-            entry[f"{mk}_mean"] = float(np.mean(vals))
-            entry[f"{mk}_std"] = float(np.std(vals))
-        stats.append(entry)
+        stats.append({
+            "condition": cond,
+            "label": rows[0]["label"],
+            "n_seeds": len(rows),
+            "rep_wav": rows[0]["wav_path"],
+            **_aggregate_metric_stats(rows, metric_keys),
+        })
     return stats
 
 
@@ -847,7 +859,7 @@ def make_fig3_layer_scheduling(
     fig = plt.figure(figsize=(3.5 * n_cols, 7.6), dpi=200)
     gs = GridSpec(3, n_cols, height_ratios=[2.2, 1.0, 1.8], hspace=0.40, wspace=0.25, figure=fig)
 
-    # Row 1 & Row 2: Spectrogram + Temporal RMS/Flux Envelope
+    # Row 1 & Row 2: Spectrogram + Temporal RMS Envelope
     for c, st in enumerate(stats):
         ax_spec = fig.add_subplot(gs[0, c])
         _plot_spec_and_psd(
@@ -1021,18 +1033,14 @@ def save_metrics_tables(records: List[Dict[str, Any]], out_dir: Path) -> None:
         if isinstance(v, (int, float)) and k not in ("seed",)
     ]
     for (suite, cond), rows in grouped.items():
-        srow: Dict[str, Any] = {
+        summary_rows.append({
             "suite": suite,
             "condition": cond,
             "label": rows[0]["label"].replace("\n", " "),
             "model_type": rows[0]["model_type"],
             "n_seeds": len(rows),
-        }
-        for mk in metric_keys:
-            vals = [float(r[mk]) for r in rows]
-            srow[f"{mk}_mean"] = round(float(np.mean(vals)), 6)
-            srow[f"{mk}_std"] = round(float(np.std(vals)), 6)
-        summary_rows.append(srow)
+            **_aggregate_metric_stats(rows, metric_keys, round_digits=6),
+        })
 
     summary_csv = out_dir / "summary_by_condition.csv"
     with open(summary_csv, "w", newline="", encoding="utf-8") as f:

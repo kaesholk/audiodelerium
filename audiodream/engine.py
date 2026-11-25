@@ -313,31 +313,24 @@ class AudioDreamEngine:
         parsed_schedule: List[Dict[str, Any]] = []
         default_cls_target = target_class if target_class is not None else "Synthesizer"
 
+        def _make_class_stage(raw_item: str, cls_target: Union[str, int]) -> Dict[str, Any]:
+            idx = panns.get_class_index(cls_target)
+            name = panns.labels.get(idx, str(idx))
+            return {
+                "raw": raw_item,
+                "type": "class",
+                "layer_name": None,
+                "class_idx": idx,
+                "class_name": name,
+                "display": f"class:{name}",
+            }
+
         for item in raw_items:
             item_lower = item.lower()
             if item_lower in ("class", "target_class"):
-                idx = panns.get_class_index(default_cls_target)
-                name = panns.labels.get(idx, str(idx))
-                parsed_schedule.append({
-                    "raw": item,
-                    "type": "class",
-                    "layer_name": None,
-                    "class_idx": idx,
-                    "class_name": name,
-                    "display": f"class:{name}",
-                })
+                parsed_schedule.append(_make_class_stage(item, default_cls_target))
             elif item_lower.startswith("class:"):
-                cls_sub = item.split(":", 1)[1].strip()
-                idx = panns.get_class_index(cls_sub)
-                name = panns.labels.get(idx, str(idx))
-                parsed_schedule.append({
-                    "raw": item,
-                    "type": "class",
-                    "layer_name": None,
-                    "class_idx": idx,
-                    "class_name": name,
-                    "display": f"class:{name}",
-                })
+                parsed_schedule.append(_make_class_stage(item, item.split(":", 1)[1].strip()))
             elif item in valid_layers:
                 parsed_schedule.append({
                     "raw": item,
@@ -348,18 +341,8 @@ class AudioDreamEngine:
                     "display": item,
                 })
             else:
-                # Try resolving as AudioSet class
                 try:
-                    idx = panns.get_class_index(item)
-                    name = panns.labels.get(idx, str(idx))
-                    parsed_schedule.append({
-                        "raw": item,
-                        "type": "class",
-                        "layer_name": None,
-                        "class_idx": idx,
-                        "class_name": name,
-                        "display": f"class:{name}",
-                    })
+                    parsed_schedule.append(_make_class_stage(item, item))
                 except Exception:
                     raise ValueError(
                         f"Unrecognized target '{item}' in layer schedule. "
@@ -367,31 +350,20 @@ class AudioDreamEngine:
                         f"{sorted(list(valid_layers))}, 'class', or an AudioSet class name/id."
                     )
 
-        # Primary references for summary
-        primary_class_name = None
-        primary_class_idx = None
-        for s in parsed_schedule:
-            if s["type"] == "class":
-                primary_class_name = s["class_name"]
-                primary_class_idx = s["class_idx"]
-                break
+        primary_class_name = next(
+            (s["class_name"] for s in parsed_schedule if s["type"] == "class"), None
+        )
+        primary_class_idx = next(
+            (s["class_idx"] for s in parsed_schedule if s["type"] == "class"), None
+        )
+        primary_layer = next(
+            (s["layer_name"] for s in parsed_schedule if s["type"] == "layer"), None
+        )
 
-        primary_layer = None
-        for s in parsed_schedule:
-            if s["type"] == "layer":
-                primary_layer = s["layer_name"]
-                break
-
-        # Waveform parameterization: from input audio or from pure noise
-        if init_noise:
-            seed_32k = torch.randn_like(wave_32k) * 0.05
-            param = nn.Parameter(seed_32k.clone())
-        else:
-            seed_32k = wave_32k.clone()
-            param = nn.Parameter(seed_32k.clone())
+        seed_32k = torch.randn_like(wave_32k) * 0.05 if init_noise else wave_32k.clone()
+        param = nn.Parameter(seed_32k.clone())
         optimizer = torch.optim.AdamW([param], lr=lr, weight_decay=1e-5)
 
-        # Frequency scale conditioning: shapes sonic character (linear, log/pink-tilt, or harmonic overtone grid)
         spectral_mask, mask_meta = build_spectral_mask(
             samples=wave_32k.shape[-1],
             sample_rate=target_sr,
@@ -406,13 +378,6 @@ class AudioDreamEngine:
         rot_bins = -2.0 * np.pi * 5.0 * k_bins / 16.0
         phase_cos_rot = torch.cos(rot_bins).view(1, 1, 1, 513)
         phase_sin_rot = torch.sin(rot_bins).view(1, 1, 1, 513)
-
-        # 1D low-pass kernel fallback (used if spectral_mask is disabled)
-        kernel_size = 15
-        sigma = 3.0
-        k = torch.arange(kernel_size, device=self.device).float() - kernel_size // 2
-        grad_kernel = torch.exp(-0.5 * (k / sigma) ** 2)
-        grad_kernel = (grad_kernel / grad_kernel.sum()).view(1, 1, -1)
 
         model_name_str = "Wavegram-CNN14 (Raw Waveform)" if isinstance(panns, WavegramCNN14) else "CNN14 (Spectrogram)"
         print(f"\n--- Running Audio DeepDream ({model_name_str}) ---")
@@ -546,20 +511,15 @@ class AudioDreamEngine:
             total_loss.backward()
 
             # Gradient spectral conditioning (linear, log pink-tilt, or harmonic overtone grid)
-            if spectral_mask is not None and param.grad is not None:
+            if param.grad is not None:
                 g_fft = torch.fft.rfft(param.grad, dim=-1)
                 g_fft = g_fft * spectral_mask
-                param.grad.data.copy_(torch.fft.irfft(g_fft, n=param.grad.shape[-1], dim=-1))
-            elif use_grad_filter and param.grad is not None:
-                pad = kernel_size // 2
-                g = F.pad(param.grad.unsqueeze(1), (pad, pad), mode="reflect")
-                filtered_g = F.conv1d(g, grad_kernel).squeeze(1)
-                param.grad.data.copy_(filtered_g)
+                with torch.no_grad():
+                    param.grad.copy_(torch.fft.irfft(g_fft, n=param.grad.shape[-1], dim=-1))
 
             torch.nn.utils.clip_grad_norm_([param], 1.0)
             optimizer.step()
 
-            # Soft clamp
             with torch.no_grad():
                 param.clamp_(-1.0, 1.0)
 
@@ -574,7 +534,6 @@ class AudioDreamEngine:
                 dreamed_wave = param.detach()
                 seed_wave = seed_32k
 
-            # Match original sample length on tensor level before post-processing
             if dreamed_wave.shape[-1] > orig_samples:
                 dreamed_wave = dreamed_wave[..., :orig_samples]
                 seed_wave = seed_wave[..., :orig_samples]
@@ -582,32 +541,14 @@ class AudioDreamEngine:
                 dreamed_wave = F.pad(dreamed_wave, (0, orig_samples - dreamed_wave.shape[-1]))
                 seed_wave = F.pad(seed_wave, (0, orig_samples - seed_wave.shape[-1]))
 
-            # Post-optimization phase refinement (Griffin-Lim)
-            if phase_mode == "hybrid":
+            if phase_mode in ("hybrid", "griffin-lim"):
                 mag, phase = audio_to_stft(dreamed_wave.unsqueeze(0), n_fft=1024, hop_length=256)
                 refined_phase = griffin_lim_refine(
                     mag,
                     n_fft=1024,
                     hop_length=256,
-                    num_iters=16,
-                    init_phase=phase,
-                    length=dreamed_wave.shape[-1],
-                )
-                dreamed_wave = stft_to_audio(
-                    mag,
-                    refined_phase,
-                    n_fft=1024,
-                    hop_length=256,
-                    length=dreamed_wave.shape[-1],
-                ).squeeze(0)
-            elif phase_mode == "griffin-lim":
-                mag, _ = audio_to_stft(dreamed_wave.unsqueeze(0), n_fft=1024, hop_length=256)
-                refined_phase = griffin_lim_refine(
-                    mag,
-                    n_fft=1024,
-                    hop_length=256,
-                    num_iters=24,
-                    init_phase=None,
+                    num_iters=16 if phase_mode == "hybrid" else 24,
+                    init_phase=phase if phase_mode == "hybrid" else None,
                     length=dreamed_wave.shape[-1],
                 )
                 dreamed_wave = stft_to_audio(
@@ -620,18 +561,6 @@ class AudioDreamEngine:
 
         dreamed_wave_np = dreamed_wave.cpu().numpy().T
         seed_wave_np = seed_wave.cpu().numpy().T
-
-        # Match original length exactly
-        if dreamed_wave_np.shape[0] > orig_samples:
-            dreamed_wave_np = dreamed_wave_np[:orig_samples]
-            seed_wave_np = seed_wave_np[:orig_samples]
-        elif dreamed_wave_np.shape[0] < orig_samples:
-            pad = np.zeros(
-                (orig_samples - dreamed_wave_np.shape[0], dreamed_wave_np.shape[1]),
-                dtype=dreamed_wave_np.dtype,
-            )
-            dreamed_wave_np = np.vstack([dreamed_wave_np, pad])
-            seed_wave_np = np.vstack([seed_wave_np, pad])
 
         # Save pure dream residual (isolated hallucination with original audio or noise completely subtracted)
         carrier_np = seed_wave_np if init_noise else orig_waveform_np
@@ -702,10 +631,9 @@ class AudioDreamEngine:
             "files": {
                 "dreamed_audio": str(output_wav),
                 "spectrogram_plot": str(output_plot),
+                "dream_residual": str(residual_wav),
             },
         }
-        if residual_wav:
-            summary["files"]["dream_residual"] = str(residual_wav)
         with open(output_dir / "summary.json", "w") as f:
             json.dump(summary, f, indent=2)
 

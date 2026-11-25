@@ -5,7 +5,6 @@ Provides standalone CLI entry points for Differentiable Audio DeepDream (PANNs C
 
 import argparse
 from pathlib import Path
-import sys
 import torch
 
 from .engine import AudioDreamEngine
@@ -168,7 +167,6 @@ def main(argv=None):
     print(f"Initializing AudioDream Engine on {device}...")
     engine = AudioDreamEngine(device=device)
 
-    # Determine target objective
     target_layer = args.layer
     if args.channel is not None and target_layer is None and args.layer_schedule is None:
         target_layer = "conv_block3"

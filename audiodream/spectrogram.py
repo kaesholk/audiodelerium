@@ -10,9 +10,6 @@ import warnings
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
-import torchaudio
 
 
 def audio_to_stft(
@@ -37,7 +34,6 @@ def audio_to_stft(
     if window is None:
         window = torch.hann_window(n_fft, device=device)
 
-    # Flatten batch and channel for stft: (B*C, T)
     b, c, t = waveform.shape
     wave_flat = waveform.view(b * c, t)
 
@@ -48,7 +44,6 @@ def audio_to_stft(
         window=window,
         return_complex=True,
     )
-    # stft shape: (B*C, freq_bins, time_frames)
     freq_bins, time_frames = stft.shape[-2], stft.shape[-1]
     stft = stft.view(b, c, freq_bins, time_frames)
 
@@ -141,42 +136,27 @@ def plot_spectrogram_comparison(
     fig, axes = plt.subplots(2, 2, figsize=(14, 8), dpi=150)
     plt.suptitle(title, fontsize=14, fontweight="bold", y=0.98)
 
-    # 1. Waveform plots
-    time_orig = np.linspace(0, len(orig_mono) / sr, len(orig_mono))
-    time_dream = np.linspace(0, len(dreamed_mono) / sr, len(dreamed_mono))
+    panels = [
+        (0, orig_mono, "Original", "#1f77b4"),
+        (1, dreamed_mono, "Dreamed", "#d62728"),
+    ]
+    for col, mono, prefix, color in panels:
+        time_axis = np.linspace(0, len(mono) / sr, len(mono))
+        axes[0, col].plot(time_axis, mono, color=color, alpha=0.85, lw=0.8)
+        axes[0, col].set_title(f"{prefix} Waveform", fontsize=11, fontweight="semibold")
+        axes[0, col].set_xlabel("Time (s)")
+        axes[0, col].set_ylabel("Amplitude")
+        axes[0, col].grid(True, alpha=0.3)
+        axes[0, col].set_ylim(-1.05, 1.05)
 
-    axes[0, 0].plot(time_orig, orig_mono, color="#1f77b4", alpha=0.85, lw=0.8)
-    axes[0, 0].set_title("Original Waveform", fontsize=11, fontweight="semibold")
-    axes[0, 0].set_xlabel("Time (s)")
-    axes[0, 0].set_ylabel("Amplitude")
-    axes[0, 0].grid(True, alpha=0.3)
-    axes[0, 0].set_ylim(-1.05, 1.05)
-
-    axes[0, 1].plot(time_dream, dreamed_mono, color="#d62728", alpha=0.85, lw=0.8)
-    axes[0, 1].set_title("Dreamed Waveform", fontsize=11, fontweight="semibold")
-    axes[0, 1].set_xlabel("Time (s)")
-    axes[0, 1].set_ylabel("Amplitude")
-    axes[0, 1].grid(True, alpha=0.3)
-    axes[0, 1].set_ylim(-1.05, 1.05)
-
-    # 2. Spectrogram plots
     with np.errstate(divide="ignore"), warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        pxx_orig, freqs_orig, bins_orig, im_orig = axes[1, 0].specgram(
-            orig_mono, NFFT=1024, Fs=sr, noverlap=512, cmap="inferno"
-        )
-        axes[1, 0].set_title("Original Spectrogram", fontsize=11, fontweight="semibold")
-        axes[1, 0].set_xlabel("Time (s)")
-        axes[1, 0].set_ylabel("Frequency (Hz)")
-        axes[1, 0].set_ylim(0, min(sr // 2, 12000))
-
-        pxx_dream, freqs_dream, bins_dream, im_dream = axes[1, 1].specgram(
-            dreamed_mono, NFFT=1024, Fs=sr, noverlap=512, cmap="inferno"
-        )
-        axes[1, 1].set_title("Dreamed Spectrogram", fontsize=11, fontweight="semibold")
-        axes[1, 1].set_xlabel("Time (s)")
-        axes[1, 1].set_ylabel("Frequency (Hz)")
-        axes[1, 1].set_ylim(0, min(sr // 2, 12000))
+        for col, mono, prefix, _ in panels:
+            axes[1, col].specgram(mono, NFFT=1024, Fs=sr, noverlap=512, cmap="inferno")
+            axes[1, col].set_title(f"{prefix} Spectrogram", fontsize=11, fontweight="semibold")
+            axes[1, col].set_xlabel("Time (s)")
+            axes[1, col].set_ylabel("Frequency (Hz)")
+            axes[1, col].set_ylim(0, min(sr // 2, 12000))
 
     plt.tight_layout()
     plt.savefig(str(output_path), bbox_inches="tight")
