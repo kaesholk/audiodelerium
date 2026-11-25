@@ -530,7 +530,7 @@ def test_load_audio(dummy_wav):
     assert data.ndim == 2
 
     # Test M4A decoding if test file exists
-    m4a_path = Path("source/eq_piano.m4a")
+    m4a_path = Path("input_audio/eq_piano.m4a")
     if m4a_path.exists():
         m4a_data, m4a_sr = load_audio(m4a_path)
         assert m4a_sr > 0
@@ -634,5 +634,38 @@ def test_phase_continuity_and_wavegram_regularization(device, dummy_wav, tmp_pat
     d0, _ = sf.read(str(out_zero))
     d5, _ = sf.read(str(out_reg))
     assert np.abs(d0 - d5).max() > 1e-4
+
+
+def test_evaluate_paper_descriptors_resampling_and_diagonal(tmp_path):
+    from scripts.evaluate_paper import compute_audio_descriptors
+
+    # 16 kHz carrier modulated at 25 Hz: only detectable above 20 Hz after resampling to 32 kHz
+    sr = 16000
+    t = np.linspace(0, 2.0, sr * 2, endpoint=False)
+    mod_env = 0.5 * (1.0 + np.sin(2.0 * np.pi * 25.0 * t))
+    sig = (0.4 * mod_env * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    mod_wav = tmp_path / "mod_16k.wav"
+    sf.write(str(mod_wav), sig, sr)
+
+    desc_mod = compute_audio_descriptors(mod_wav, target_sr=32000)
+    assert desc_mod["mod_fast_ratio"] > 0.3
+
+    # Pure stationary sine wave should have near-zero temporal non-stationarity
+    pure = (0.4 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    pure_wav = tmp_path / "pure_16k.wav"
+    sf.write(str(pure_wav), pure, sr)
+    desc_pure = compute_audio_descriptors(pure_wav, target_sr=32000)
+    assert desc_pure["temporal_nonstationarity"] < 0.01
+    assert desc_pure["phase_error"] < 0.02
+
+    # Multi-band transition should yield high temporal non-stationarity
+    n_seg = 2048
+    t_seg = np.arange(n_seg) / 32000.0
+    seg_a = sum(0.05 * np.sin(2.0 * np.pi * f * t_seg) for f in range(500, 4000, 200))
+    seg_b = sum(0.05 * np.sin(2.0 * np.pi * f * t_seg) for f in range(8000, 15000, 200))
+    step_wav = tmp_path / "step_32k.wav"
+    sf.write(str(step_wav), np.concatenate([seg_a, seg_b]).astype(np.float32), 32000)
+    desc_step = compute_audio_descriptors(step_wav, target_sr=32000)
+    assert desc_step["temporal_nonstationarity"] > 0.4
 
 

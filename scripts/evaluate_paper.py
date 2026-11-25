@@ -28,10 +28,12 @@ from __future__ import annotations
 
 import argparse
 import csv
+from fractions import Fraction
 import json
 import random
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+import warnings
 
 import matplotlib
 matplotlib.use("Agg")
@@ -70,6 +72,17 @@ def ensure_reference_noise_wav(path: Path, duration_s: float = 4.0, sr: int = 32
     return path
 
 
+def ensure_musical_excerpt_wav(src_path: Path, dest_path: Path, max_duration_s: float = 4.0) -> Path:
+    """Extracts a deterministic prefix excerpt from a musical source file so evaluation duration matches white noise."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if not dest_path.exists():
+        data, sr = load_audio(src_path)
+        max_samples = max(1, int(round(max_duration_s * sr)))
+        excerpt = data[:max_samples].astype(np.float32)
+        sf.write(str(dest_path), excerpt, sr, subtype="PCM_16")
+    return dest_path
+
+
 # ---------------------------------------------------------------------------
 # Quantitative Acoustic & Diversity Descriptors (NumPy / SciPy / PyTorch)
 # ---------------------------------------------------------------------------
@@ -83,10 +96,17 @@ def _to_mono_float(wav: np.ndarray) -> np.ndarray:
 def compute_audio_descriptors(wav_path: Path, target_sr: int = 32000) -> Dict[str, float]:
     """
     Computes spectral, temporal, modulation, and phase-coherence descriptors
-    for a synthesized waveform without external dependencies beyond NumPy/SciPy/PyTorch.
+    at a uniform target_sr without external dependencies beyond NumPy/SciPy/PyTorch.
     """
     data, sr = load_audio(wav_path)
     x = _to_mono_float(data)
+    if sr != target_sr:
+        frac = Fraction(target_sr / sr).limit_denominator(512)
+        x_t = torch.from_numpy(x.astype(np.float32)).unsqueeze(0)
+        if frac.numerator != frac.denominator:
+            x_t = aF.resample(x_t, orig_freq=frac.denominator, new_freq=frac.numerator)
+        x = x_t.squeeze(0).numpy().astype(np.float64)
+        sr = target_sr
     if len(x) < 2048:
         x = np.pad(x, (0, 2048 - len(x)))
 
@@ -181,8 +201,12 @@ def compute_audio_descriptors(wav_path: Path, target_sr: int = 32000) -> Dict[st
         lp_sub = log_pow
     lp_centered = lp_sub - np.mean(lp_sub, axis=1, keepdims=True)
     lp_norm = lp_centered / (np.linalg.norm(lp_centered, axis=1, keepdims=True) + 1e-10)
-    sim_mat = lp_norm @ lp_norm.T
-    temporal_nonstationarity = float(1.0 - np.mean(sim_mat))
+    if len(lp_norm) >= 2:
+        sim_mat = lp_norm @ lp_norm.T
+        triu = sim_mat[np.triu_indices(len(lp_norm), k=1)]
+        temporal_nonstationarity = float(1.0 - np.mean(triu))
+    else:
+        temporal_nonstationarity = 0.0
 
     # 10. Envelope Modulation Spectrum (slow <4 Hz vs mid 4-20 Hz vs fast >20 Hz)
     env_sr = sr / hop  # ~62.5 Hz at 32kHz
@@ -581,7 +605,9 @@ def _plot_spec_and_psd(
     inset_waveform: bool = False,
 ) -> None:
     x, sr = _load_mono(wav_path)
-    ax_spec.specgram(x, NFFT=1024, Fs=sr, noverlap=768, cmap="inferno")
+    with np.errstate(divide="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        ax_spec.specgram(x, NFFT=1024, Fs=sr, noverlap=768, cmap="inferno")
     ax_spec.set_ylim(0, min(sr / 2, max_freq))
     ax_spec.set_title(title, fontsize=9.5, fontweight="semibold", pad=4)
     if show_ylabel:
@@ -737,9 +763,11 @@ def make_fig1_layer_atlas(
     # Panel C: Modulation Band Balance (<4 Hz vs >20 Hz)
     ax3 = fig.add_subplot(bot_gs[0, 2])
     y3_slow = [s["mod_slow_ratio_mean"] for s in stats]
+    e3_slow = [s["mod_slow_ratio_std"] for s in stats]
     y3_fast = [s["mod_fast_ratio_mean"] for s in stats]
-    ax3.plot(x_idx, y3_slow, marker="o", color="#9467bd", lw=1.6, label="Slow (<4 Hz)")
-    ax3.plot(x_idx, y3_fast, marker="d", color="#ff7f0e", lw=1.6, label="Fast (>20 Hz)")
+    e3_fast = [s["mod_fast_ratio_std"] for s in stats]
+    ax3.errorbar(x_idx, y3_slow, yerr=e3_slow, marker="o", capsize=3, color="#9467bd", lw=1.6, label="Slow (<4 Hz)")
+    ax3.errorbar(x_idx, y3_fast, yerr=e3_fast, marker="d", capsize=3, color="#ff7f0e", lw=1.6, label="Fast (>20 Hz)")
     ax3.set_title("Envelope Modulation Bands", fontsize=9.5, fontweight="semibold")
     ax3.set_ylabel("Energy Fraction", fontsize=8)
     ax3.set_xticks(x_idx)
@@ -842,19 +870,22 @@ def make_fig2_channel_specialization(
 def make_fig3_layer_scheduling(
     records: List[Dict[str, Any]],
     out_path: Path,
+    suite: str = "schedules",
+    cond_prefix: str = "",
+    title_suffix: str = "",
 ) -> Optional[Path]:
     order = [
-        "cnn14_single_fine",
-        "cnn14_single_coarse",
-        "cnn14_fine_to_coarse",
-        "cnn14_coarse_to_fine",
+        f"{cond_prefix}cnn14_single_fine",
+        f"{cond_prefix}cnn14_single_coarse",
+        f"{cond_prefix}cnn14_fine_to_coarse",
+        f"{cond_prefix}cnn14_coarse_to_fine",
     ]
-    stats = _group_stats(records, "schedules", order)
+    stats = _group_stats(records, suite, order)
     if not stats:
         return None
 
     # Include wavegram coarse-to-fine in bottom metric comparison if present
-    wg_stats = _group_stats(records, "schedules", ["wavegram_coarse_to_fine"])
+    wg_stats = _group_stats(records, suite, [f"{cond_prefix}wavegram_coarse_to_fine"])
     all_metric_stats = stats + wg_stats
 
     n_cols = len(stats)
@@ -917,7 +948,12 @@ def make_fig3_layer_scheduling(
         ax_b.tick_params(axis="y", labelsize=7.5)
         ax_b.grid(True, axis="y", alpha=0.3)
 
-    fig.suptitle("Layer Scheduling Comparison: Coarse-to-Fine vs. Single-Layer & Fine-to-Coarse", fontsize=12, fontweight="bold", y=0.98)
+    fig.suptitle(
+        f"Layer Scheduling Comparison: Coarse-to-Fine vs. Single-Layer & Fine-to-Coarse{title_suffix}",
+        fontsize=12,
+        fontweight="bold",
+        y=0.98,
+    )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(str(out_path), bbox_inches="tight")
     plt.close(fig)
@@ -948,9 +984,17 @@ def make_fig4_ablations(
         x_p = np.arange(2)
         width = 0.35
         hf_vals = [s["hf_ratio_6k_mean"] for s in arch_stats]
+        hf_stds = [s["hf_ratio_6k_std"] for s in arch_stats]
         ph_vals = [s["phase_error_mean"] for s in arch_stats]
-        ax_m.bar(x_p - width / 2, hf_vals, width, label="HF Ratio (>6 kHz)", color="#d62728", alpha=0.85)
-        ax_m.bar(x_p + width / 2, ph_vals, width, label="Phase Flutter Error", color="#1f77b4", alpha=0.85)
+        ph_stds = [s["phase_error_std"] for s in arch_stats]
+        ax_m.bar(
+            x_p - width / 2, hf_vals, width, yerr=hf_stds, capsize=3,
+            label="HF Ratio (>6 kHz)", color="#d62728", alpha=0.85,
+        )
+        ax_m.bar(
+            x_p + width / 2, ph_vals, width, yerr=ph_stds, capsize=3,
+            label="Phase Flutter Error", color="#1f77b4", alpha=0.85,
+        )
         ax_m.set_xticks(x_p)
         ax_m.set_xticklabels([s["label"] for s in arch_stats], fontsize=8)
         ax_m.set_title("Backbone Artifact Comparison", fontsize=9.5, fontweight="semibold")
@@ -1091,7 +1135,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Channel indices to evaluate in the channel specialization suite.",
     )
     parser.add_argument(
-        "--musical-input", type=Path, default=Path("source/eq_piano.m4a"),
+        "--musical-input", type=Path, default=Path("input_audio/eq_piano.m4a"),
         help="Optional musical source audio for schedule comparison alongside white noise.",
     )
     parser.add_argument("--device", type=str, default=None, help="Device ('cuda', 'cpu', or auto).")
@@ -1114,7 +1158,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     print(f"Using device: {device}")
 
     ref_noise = ensure_reference_noise_wav(args.out_dir / "inputs" / "white_noise_ref.wav", duration_s=args.duration)
-    musical_wav = args.musical_input if args.musical_input and args.musical_input.exists() else None
+    musical_wav = None
+    if args.musical_input and args.musical_input.exists():
+        musical_wav = ensure_musical_excerpt_wav(
+            args.musical_input,
+            args.out_dir / "inputs" / "musical_excerpt.wav",
+            max_duration_s=args.duration,
+        )
 
     jobs = build_experiment_jobs(
         suites=args.suites,
@@ -1145,6 +1195,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         make_fig1_layer_atlas(records, "cnn14", CNN14_LAYERS, fig_dir / "fig1b_layer_atlas_cnn14.png"),
         make_fig2_channel_specialization(records, fig_dir / "fig2_channel_specialization.png"),
         make_fig3_layer_scheduling(records, fig_dir / "fig3_layer_scheduling.png"),
+        make_fig3_layer_scheduling(
+            records,
+            fig_dir / "fig3b_layer_scheduling_musical.png",
+            suite="schedules_musical",
+            cond_prefix="musical_",
+            title_suffix=" (Musical Source)",
+        ),
         make_fig4_ablations(records, fig_dir / "fig4_control_ablations.png"),
     ]
     print("\nGenerated figures:")
