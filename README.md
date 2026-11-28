@@ -1,6 +1,6 @@
 # AudioDelerium
 
-**AudioDelerium** is a PyTorch library and CLI for gradient-based activation maximization on audio waveforms using PANNs (*Pretrained Audio Neural Networks*) trained on AudioSet's 527 classes.
+**AudioDelerium** is a PyTorch library and CLI for gradient-based activation maximization on audio waveforms using PANNs (*Pretrained Audio Neural Networks*) trained on 527 of AudioSet's classes.
 
 It optimizes an audio waveform directly via AdamW to maximize target class logits or intermediate layer L2 activations in either **Wavegram-CNN14** (`wavegram`, raw 1D waveform + 2D CNN) or **CNN14** (`cnn14`, 64-bin log-mel spectrogram + 2D CNN).
 
@@ -45,14 +45,14 @@ audiodelerium -i input.wav --model wavegram --layer pre_block2 --channel 10 -o r
 audiodelerium -i input.wav --model cnn14 --layer conv_block3 --channel 42 -o results/cnn_ch42
 ```
 
-### Multi-Stage Layer Schedules
+### Layer Scheduling
 Split optimization steps evenly across a comma-separated sequence of layers and/or classes:
 ```bash
 audiodelerium -i input.wav --model wavegram --layers "pre_block1,conv_block3,class" --target-class "Synthesizer" --steps 30 -o results/sched
 audiodelerium -i input.wav --model wavegram --layers "pre_block2,class:Electric guitar,class:Synthesizer" --steps 30 -o results/morph
 ```
 
-### Frequency-Domain Gradient Conditioning
+### Frequency-Domain
 Apply a zero-phase FFT mask to parameter gradients at each step:
 - `linear` (default): wideband up to sigmoid rolloff (`--freq-cutoff`, default `8000` Hz)
 - `log`: $1 / f^{0.75}$ spectral weighting with sigmoid rolloff (`--freq-cutoff`, default `4500` Hz)
@@ -63,7 +63,7 @@ audiodelerium -i input.wav --layer conv_block3 --freq-scale log --freq-cutoff 45
 audiodelerium -i input.wav --layer conv_block3 --freq-scale harmonic --f0 C3
 ```
 
-### Phase Regularization & Reconstruction
+### Phase Regularization
 ```bash
 # Second-order inter-frame phase continuity regularizer + Griffin-Lim warm-started post-processing
 audiodelerium -i input.wav --layer conv_block3 --phase-weight 1.0 --phase-mode hybrid
@@ -79,7 +79,7 @@ audiodelerium -i input.wav --target-class "Synthesizer" --speed 2.0 -o results/s
 audiodelerium -i input.wav --target-class "Synthesizer" --speed -2 -o results/speed_half
 ```
 
-### Noise Initialization, Residual Mixing & Long-File Chunking
+### Noise Initialization, Residual Mixing & Chunking
 ```bash
 # Optimize starting from Gaussian noise and output only the optimization delta
 audiodelerium -i input.wav --layer conv_block3 --init-noise --orig-mix 0.0 -o results/from_noise
