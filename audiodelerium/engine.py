@@ -274,7 +274,7 @@ def _compute_chunk_windows(
     return windows
 
 
-class AudioDreamEngine:
+class AudioDeleriumEngine:
     """
     Executes differentiable audio-native DeepDreaming via PANNs CNN14 on audio waveforms.
     """

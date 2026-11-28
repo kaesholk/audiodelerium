@@ -1,5 +1,5 @@
 """
-Reproducible Evaluation & Publication Figure Generator for AudioDream / AudioDelerium.
+Reproducible Evaluation & Publication Figure Generator for AudioDelerium / AudioDelerium.
 
 Runs controlled white-noise (and optional musical-source) probing experiments across:
   1. layers    - Layer-wise receptive field / spectral-temporal atlas (Wavegram & CNN14)
@@ -45,8 +45,8 @@ import soundfile as sf
 import torch
 import torchaudio.functional as aF
 
-from audiodream.engine import AudioDreamEngine, load_audio
-from audiodream.panns import load_model
+from audiodelerium.engine import AudioDeleriumEngine, load_audio
+from audiodelerium.panns import load_model
 
 
 # ---------------------------------------------------------------------------
@@ -520,7 +520,7 @@ def run_jobs(
     skip_existing: bool = True,
     figures_only: bool = False,
 ) -> List[Dict[str, Any]]:
-    engine = None if figures_only else AudioDreamEngine(device=device)
+    engine = None if figures_only else AudioDeleriumEngine(device=device)
     records: List[Dict[str, Any]] = []
 
     for i, job in enumerate(jobs, start=1):
@@ -1100,7 +1100,7 @@ def save_metrics_tables(records: List[Dict[str, Any]], out_dir: Path) -> None:
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run controlled evaluation experiments & generate figures for the AudioDream paper."
+        description="Run controlled evaluation experiments & generate figures for the AudioDelerium paper."
     )
     parser.add_argument(
         "--out-dir", "-o", type=Path, default=Path("results/paper_eval"),

@@ -1,5 +1,5 @@
 """
-Unit tests for AudioDream: STFT spectrogram inversion, PANNs model, and engine.
+Unit tests for AudioDelerium: STFT spectrogram inversion, PANNs model, and engine.
 """
 
 from pathlib import Path
@@ -9,15 +9,15 @@ import pytest
 import soundfile as sf
 import torch
 
-from audiodream.engine import (
-    AudioDreamEngine,
+from audiodelerium.engine import (
+    AudioDeleriumEngine,
     build_spectral_mask,
     load_audio,
     parse_f0,
     phase_continuity_loss,
 )
-from audiodream.panns import PANNsCNN14, WavegramCNN14
-from audiodream.spectrogram import (
+from audiodelerium.panns import PANNsCNN14, WavegramCNN14
+from audiodelerium.spectrogram import (
     audio_to_stft,
     griffin_lim_refine,
     stft_to_audio,
@@ -99,7 +99,7 @@ def test_panns_architecture(device):
 
 
 def test_audio_dream_engine_mini_run(device, dummy_wav, tmp_path):
-    engine = AudioDreamEngine(device=device)
+    engine = AudioDeleriumEngine(device=device)
     out_dir = tmp_path / "audio_dream_native"
 
     res_wav = engine.dream(
@@ -118,7 +118,7 @@ def test_audio_dream_engine_mini_run(device, dummy_wav, tmp_path):
 
 
 def test_audio_dream_engine_target_class_mini_run(device, dummy_wav, tmp_path):
-    engine = AudioDreamEngine(device=device)
+    engine = AudioDeleriumEngine(device=device)
     out_dir = tmp_path / "audio_dream_native_class"
 
     res_wav = engine.dream(
@@ -137,7 +137,7 @@ def test_audio_dream_engine_target_class_mini_run(device, dummy_wav, tmp_path):
 
 
 def test_audio_dream_engine_channel_mini_run(device, dummy_wav, tmp_path):
-    engine = AudioDreamEngine(device=device)
+    engine = AudioDeleriumEngine(device=device)
     out_dir = tmp_path / "audio_dream_native_channel"
 
     res_wav = engine.dream(
@@ -158,7 +158,7 @@ def test_audio_dream_engine_channel_mini_run(device, dummy_wav, tmp_path):
 
 
 def test_audio_dream_engine_init_noise_residual(device, dummy_wav, tmp_path):
-    engine = AudioDreamEngine(device=device)
+    engine = AudioDeleriumEngine(device=device)
     out_dir = tmp_path / "audio_dream_native_noise"
 
     res_wav = engine.dream(
@@ -221,7 +221,7 @@ def test_build_spectral_mask():
 
 
 def test_audio_dream_engine_freq_scales(device, dummy_wav, tmp_path):
-    engine = AudioDreamEngine(device=device)
+    engine = AudioDeleriumEngine(device=device)
 
     for scale in ["log", "harmonic"]:
         out_dir = tmp_path / f"audio_dream_{scale}"
@@ -245,7 +245,7 @@ def test_audio_dream_engine_freq_scales(device, dummy_wav, tmp_path):
 
 
 def test_audio_dream_engine_phase_modes(device, dummy_wav, tmp_path):
-    engine = AudioDreamEngine(device=device)
+    engine = AudioDeleriumEngine(device=device)
 
     for p_mode in ["hybrid", "griffin-lim"]:
         out_dir = tmp_path / f"audio_dream_phase_{p_mode}"
@@ -290,7 +290,7 @@ def test_wavegram_architecture(device):
 
 
 def test_wavegram_dream_engine_mini_run(device, dummy_wav, tmp_path):
-    engine = AudioDreamEngine(device=device)
+    engine = AudioDeleriumEngine(device=device)
     out_dir = tmp_path / "audio_dream_wavegram_class"
 
     res_wav = engine.dream(
@@ -311,7 +311,7 @@ def test_wavegram_dream_engine_mini_run(device, dummy_wav, tmp_path):
 
 
 def test_wavegram_dream_layer_channel_mini_run(device, dummy_wav, tmp_path):
-    engine = AudioDreamEngine(device=device)
+    engine = AudioDeleriumEngine(device=device)
     out_dir = tmp_path / "audio_dream_wavegram_channel"
 
     # Test dreaming into 1D front-end layer channel
@@ -333,7 +333,7 @@ def test_wavegram_dream_layer_channel_mini_run(device, dummy_wav, tmp_path):
 
 
 def test_audio_dream_engine_speed_varispeed(device, dummy_wav, tmp_path):
-    engine = AudioDreamEngine(device=device)
+    engine = AudioDeleriumEngine(device=device)
 
     # Read original audio to check length
     orig_data, orig_sr = sf.read(str(dummy_wav))
@@ -370,7 +370,7 @@ def test_audio_dream_engine_speed_varispeed(device, dummy_wav, tmp_path):
 
 
 def test_audio_dream_engine_layer_schedule(device, dummy_wav, tmp_path):
-    engine = AudioDreamEngine(device=device)
+    engine = AudioDeleriumEngine(device=device)
 
     # 1. Comma-separated schedule on CNN14
     out_dir1 = tmp_path / "audio_dream_sched_cnn14"
@@ -432,7 +432,7 @@ def test_audio_dream_engine_layer_schedule(device, dummy_wav, tmp_path):
 
 
 def test_cli_layer_schedule_args():
-    from audiodream.cli import parse_args
+    from audiodelerium.cli import parse_args
 
     args = parse_args(["-i", "dummy.wav", "--layers", "pre_block1,conv_block3,class", "--speed", "1.5"])
     assert args.layer_schedule == "pre_block1,conv_block3,class"
@@ -442,7 +442,7 @@ def test_cli_layer_schedule_args():
 
 
 def test_target_precedence_and_channel_validation(device, dummy_wav, tmp_path):
-    engine = AudioDreamEngine(device=device)
+    engine = AudioDeleriumEngine(device=device)
 
     # Channel without layer defaults consistently to pre_block2 on wavegram
     res_wav = engine.dream(
@@ -489,7 +489,7 @@ def test_griffin_lim_residual_isolation_and_orig_mix_scale(device, tmp_path):
     in_wav = tmp_path / "quiet.wav"
     sf.write(str(in_wav), quiet, sr)
 
-    engine = AudioDreamEngine(device=device)
+    engine = AudioDeleriumEngine(device=device)
 
     # Zero-step-change + Griffin-Lim should yield silence in residual (no phase-mismatch carrier leakage)
     out_gl = engine.dream(
@@ -539,7 +539,7 @@ def test_load_audio(dummy_wav):
 
 
 def test_audio_dream_engine_negative_speed(device, dummy_wav, tmp_path):
-    engine = AudioDreamEngine(device=device)
+    engine = AudioDeleriumEngine(device=device)
     out_dir = tmp_path / "audio_dream_neg_speed"
 
     # --speed -2 should be converted to 0.5x
@@ -558,7 +558,7 @@ def test_audio_dream_engine_negative_speed(device, dummy_wav, tmp_path):
 
 
 def test_coprime_varispeed_and_bounds(device, dummy_wav, tmp_path):
-    engine = AudioDreamEngine(device=device)
+    engine = AudioDeleriumEngine(device=device)
 
     # Decimal speed that previously caused coprime polyphase hang (44100 * 1.33 vs 32000)
     res_wav = engine.dream(
@@ -588,7 +588,7 @@ def test_coprime_varispeed_and_bounds(device, dummy_wav, tmp_path):
 
 
 def test_phase_continuity_and_wavegram_regularization(device, dummy_wav, tmp_path):
-    from audiodream.panns import STFT
+    from audiodelerium.panns import STFT
 
     stft = STFT(1024, 320).to(device)
     t = torch.arange(32000, device=device, dtype=torch.float32) / 32000.0
@@ -606,7 +606,7 @@ def test_phase_continuity_and_wavegram_regularization(device, dummy_wav, tmp_pat
     assert err_noise.item() > 0.2
 
     # Wavegram must actively optimize with phase_weight > 0 (not silently ignore it)
-    engine = AudioDreamEngine(device=device)
+    engine = AudioDeleriumEngine(device=device)
     np.random.seed(7)
     torch.manual_seed(7)
     out_zero = engine.dream(
@@ -670,7 +670,7 @@ def test_evaluate_paper_descriptors_resampling_and_diagonal(tmp_path):
 
 
 def test_chunked_gradient_accumulation(device, tmp_path):
-    from audiodream.cli import parse_args
+    from audiodelerium.cli import parse_args
 
     args = parse_args(["-i", "dummy.wav", "--chunk-seconds", "10.0"])
     assert args.chunk_seconds == 10.0
@@ -683,7 +683,7 @@ def test_chunked_gradient_accumulation(device, tmp_path):
     long_wav = tmp_path / "five_sec.wav"
     sf.write(str(long_wav), stereo, sr)
 
-    engine = AudioDreamEngine(device=device)
+    engine = AudioDeleriumEngine(device=device)
     out = engine.dream(
         input_audio_path=long_wav,
         output_dir=tmp_path / "chunked_out",

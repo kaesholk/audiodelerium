@@ -1,5 +1,5 @@
 """
-Command-line interface for AudioDream.
+Command-line interface for AudioDelerium.
 Provides standalone CLI entry points for Differentiable Audio DeepDream (PANNs CNN14).
 """
 
@@ -7,13 +7,13 @@ import argparse
 from pathlib import Path
 import torch
 
-from .engine import AudioDreamEngine
+from .engine import AudioDeleriumEngine
 
 
 def parse_args(args=None):
     parser = argparse.ArgumentParser(
-        prog="audiodream",
-        description="AudioDream: Differentiable Audio-Native DeepDream in Python",
+        prog="audiodelerium",
+        description="AudioDelerium: Differentiable Audio-Native DeepDream in Python",
     )
     parser.add_argument(
         "--input-audio",
@@ -162,8 +162,8 @@ def main(argv=None):
     else:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    print(f"Initializing AudioDream Engine on {device}...")
-    engine = AudioDreamEngine(device=device)
+    print(f"Initializing AudioDelerium Engine on {device}...")
+    engine = AudioDeleriumEngine(device=device)
 
     wav_path = engine.dream(
         input_audio_path=args.input_audio,
