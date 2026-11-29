@@ -25,7 +25,7 @@ import numpy as np
 import soundfile as sf
 import torch
 
-import audiodelerium.engine as ad_engine
+import audiodream.engine as ad_engine
 from audiodelerium.engine import AudioDeleriumEngine
 from audiodelerium.panns import load_model
 
@@ -84,6 +84,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Skip dreaming and only reassemble existing processed segments.",
     )
+    parser.add_argument(
+        "--audio-filename",
+        type=str,
+        default="dreamed_audio.wav",
+        help="Per-segment WAV filename to reassemble (e.g. 'dreamed_audio.wav' or 'dream_residual.wav').",
+    )
     return parser.parse_args()
 
 
@@ -127,6 +133,7 @@ def reassemble_segments(
     segments_dir: Path,
     out_dir: Path,
     reassembled_out: Path,
+    audio_filename: str = "dreamed_audio.wav",
 ) -> int:
     pieces: List[np.ndarray] = []
     expected_sr: Optional[int] = None
@@ -138,7 +145,7 @@ def reassemble_segments(
         orig_info = sf.info(str(in_wav))
         total_orig_frames += orig_info.frames
 
-        proc_wav = out_dir / Path(row["filename"]).stem / "dreamed_audio.wav"
+        proc_wav = out_dir / Path(row["filename"]).stem / audio_filename
         if not proc_wav.exists():
             raise FileNotFoundError(f"Missing processed segment: {proc_wav}")
 
@@ -319,7 +326,7 @@ def main() -> None:
         f"{n_fallback} layer_schedule_fallback, {n_skipped_resume} resumed)"
     )
 
-    reassemble_segments(rows, args.segments_dir, args.out_dir, args.reassembled_out)
+    reassemble_segments(rows, args.segments_dir, args.out_dir, args.reassembled_out, audio_filename=args.audio_filename)
 
 
 if __name__ == "__main__":

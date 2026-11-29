@@ -270,13 +270,15 @@ def compute_audio_descriptors(wav_path: Path, target_sr: int = 32000) -> Dict[st
 def compute_panns_embeddings(
     wav_paths: Sequence[Path],
     device: torch.device,
-) -> np.ndarray:
-    """Computes 2048-dim PANNs CNN14 embeddings for diversity & timbre-space analysis."""
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Computes 2048-dim PANNs CNN14 embeddings and Synthesizer class probabilities."""
     if not wav_paths:
-        return np.zeros((0, 2048), dtype=np.float32)
+        return np.zeros((0, 2048), dtype=np.float32), np.zeros((0,), dtype=np.float32)
     model = load_model("cnn14", sample_rate=32000, load_pretrained=True, device=device)
     model.eval()
+    synth_idx = model.get_class_index("Synthesizer")
     embs = []
+    synth_probs = []
     for p in wav_paths:
         data, sr = load_audio(p)
         mono = data.mean(axis=1) if data.ndim > 1 else data
@@ -285,7 +287,8 @@ def compute_panns_embeddings(
             t = aF.resample(t, orig_freq=sr, new_freq=32000)
         out = model(t)
         embs.append(out["embedding"].squeeze(0).cpu().numpy())
-    return np.stack(embs, axis=0)
+        synth_probs.append(float(out["clipwise_output"][0, synth_idx].item()))
+    return np.stack(embs, axis=0), np.array(synth_probs, dtype=np.float32)
 
 
 def mean_pairwise_cosine_distance(embs: np.ndarray) -> float:
@@ -505,10 +508,71 @@ def build_experiment_jobs(
                     "freq_cutoff": fcut,
                     "f0": f0,
                     "speed": spd,
+                    "phase_mode": "original",
                     "phase_weight": 0.5,
                     "steps": steps,
                     "lr": lr,
                 })
+
+    if "phase" in suites:
+        phase_configs = [
+            ("phase_none", "No Phase Reg\n(w=0.0, orig)", "original", 0.0),
+            ("phase_w0.5", "Phase Loss\n(w=0.5, orig)", "original", 0.5),
+            ("phase_w2.0", "Strong Phase\n(w=2.0, orig)", "original", 2.0),
+            ("phase_hybrid", "Hybrid G-L\n(w=0.5, hybrid)", "hybrid", 0.5),
+            ("phase_gl", "Full G-L\n(w=0.0, griffin-lim)", "griffin-lim", 0.0),
+        ]
+        for cond, label, pmode, pw in phase_configs:
+            for seed in seeds:
+                jobs.append({
+                    "suite": "phase",
+                    "condition": cond,
+                    "label": label,
+                    "model_type": "cnn14",
+                    "seed": seed,
+                    "input_wav": ref_noise_wav,
+                    "init_noise": True,
+                    "orig_mix": 0.0,
+                    "layer": None,
+                    "layer_schedule": None,
+                    "target_class": "Synthesizer",
+                    "channel": None,
+                    "freq_scale": "linear",
+                    "freq_cutoff": 8000.0,
+                    "f0": "A2",
+                    "speed": 1.0,
+                    "phase_mode": pmode,
+                    "phase_weight": pw,
+                    "steps": steps,
+                    "lr": 0.005,
+                })
+
+    if "classes" in suites and musical_wav is not None and musical_wav.exists():
+        class_targets = ["Synthesizer", "Electric guitar", "Thunderstorm", "Drum"]
+        for cls_name in class_targets:
+            safe_cls = cls_name.lower().replace(" ", "_")
+            jobs.append({
+                "suite": "classes",
+                "condition": f"class_morph_{safe_cls}",
+                "label": f"Target:\n{cls_name}",
+                "model_type": "cnn14",
+                "seed": seeds[0],
+                "input_wav": musical_wav,
+                "init_noise": False,
+                "orig_mix": 1.0,
+                "layer": None,
+                "layer_schedule": None,
+                "target_class": cls_name,
+                "channel": None,
+                "freq_scale": "linear",
+                "freq_cutoff": 8000.0,
+                "f0": "A2",
+                "speed": 1.0,
+                "phase_mode": "original",
+                "phase_weight": 0.5,
+                "steps": steps,
+                "lr": 0.005,
+            })
 
     return jobs
 
@@ -547,7 +611,7 @@ def run_jobs(
                     freq_scale=job["freq_scale"],
                     f0=job["f0"],
                     freq_cutoff=job["freq_cutoff"],
-                    phase_mode="original",
+                    phase_mode=job.get("phase_mode", "original"),
                     phase_weight=job["phase_weight"],
                     orig_mix=job["orig_mix"],
                     init_noise=job["init_noise"],
@@ -572,10 +636,11 @@ def run_jobs(
     # Compute PANNs embeddings once across all valid runs for diversity analysis
     if records:
         print("\nComputing PANNs embeddings for seed-diversity & timbre-space analysis...")
-        embs = compute_panns_embeddings([Path(r["wav_path"]) for r in records], device=device)
+        embs, synth_probs = compute_panns_embeddings([Path(r["wav_path"]) for r in records], device=device)
         # Group by (suite, condition) to compute multi-seed embedding diversity
         cond_groups: Dict[Tuple[str, str], List[int]] = {}
         for idx, r in enumerate(records):
+            r["synth_prob"] = float(synth_probs[idx])
             cond_groups.setdefault((r["suite"], r["condition"]), []).append(idx)
         for key, idxs in cond_groups.items():
             div = mean_pairwise_cosine_distance(embs[idxs])
@@ -592,6 +657,230 @@ def run_jobs(
 def _load_mono(wav_path: Path) -> Tuple[np.ndarray, int]:
     data, sr = load_audio(wav_path)
     return _to_mono_float(data), sr
+
+
+def _compute_log_mel_db(
+    x: np.ndarray,
+    sr: int,
+    n_mels: int = 80,
+    n_fft: int = 2048,
+    hop: int = 256,
+    f_min: float = 50.0,
+    f_max: float = 12000.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Computes (n_mels, n_frames) log-mel spectrogram in dB and mel center frequencies."""
+    f_max_eff = min(float(f_max), sr / 2.0 - 50.0)
+    win = np.hanning(n_fft)
+    if len(x) < n_fft:
+        x = np.pad(x, (0, n_fft - len(x)))
+    nf = max(1, 1 + (len(x) - n_fft) // hop)
+    frames = np.stack([x[i * hop : i * hop + n_fft] * win for i in range(nf)], axis=0)
+    power = np.abs(np.fft.rfft(frames, axis=1)) ** 2  # (nf, n_fft//2 + 1)
+    fb = aF.melscale_fbanks(
+        n_freqs=n_fft // 2 + 1,
+        f_min=f_min,
+        f_max=f_max_eff,
+        n_mels=n_mels,
+        sample_rate=sr,
+        norm="slaney",
+        mel_scale="slaney",
+    ).numpy()
+    mel = power @ fb  # (nf, n_mels)
+    mel_db = 10.0 * np.log10(np.maximum(mel.T, 1e-10))
+    # Approximate Slaney mel center freqs for readable y-axis ticks
+    m_min = 2595.0 * np.log10(1.0 + f_min / 700.0)
+    m_max = 2595.0 * np.log10(1.0 + f_max_eff / 700.0)
+    mel_pts = np.linspace(m_min, m_max, n_mels)
+    hz_pts = 700.0 * (10.0 ** (mel_pts / 2595.0) - 1.0)
+    return mel_db, hz_pts
+
+
+def _plot_logmel_panel(
+    ax: plt.Axes,
+    x: np.ndarray,
+    sr: int,
+    title: str = "",
+    show_ylabel: bool = True,
+    show_xlabel: bool = True,
+    n_mels: int = 80,
+    hop: int = 256,
+    f_max: float = 12000.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    mel_db, hz_pts = _compute_log_mel_db(x, sr, n_mels=n_mels, hop=hop, f_max=f_max)
+    dur = len(x) / sr
+    vmin = float(np.percentile(mel_db, 5.0))
+    vmax = float(np.percentile(mel_db, 99.5))
+    if vmax <= vmin + 1e-3:
+        vmax = vmin + 1.0
+    ax.imshow(
+        mel_db,
+        origin="lower",
+        aspect="auto",
+        extent=[0.0, dur, 0.0, float(n_mels)],
+        cmap="magma",
+        vmin=vmin,
+        vmax=vmax,
+    )
+    if title:
+        ax.set_title(title, fontsize=9, fontweight="semibold", pad=4)
+    tick_freqs = [100, 300, 1000, 3000, 8000]
+    tick_pos = [float(np.argmin(np.abs(hz_pts - tf))) for tf in tick_freqs if tf < f_max]
+    tick_lbl = ["100", "300", "1k", "3k", "8k"][: len(tick_pos)]
+    ax.set_yticks(tick_pos)
+    if show_ylabel:
+        ax.set_yticklabels(tick_lbl, fontsize=7)
+        ax.set_ylabel("Freq (Hz)", fontsize=8)
+    else:
+        ax.set_yticklabels([])
+    if show_xlabel:
+        ax.set_xlabel("Time (s)", fontsize=8)
+        ax.tick_params(axis="x", labelsize=7)
+    else:
+        ax.set_xticklabels([])
+    return mel_db, hz_pts
+
+
+def _plot_ssm_panel(
+    ax: plt.Axes,
+    mel_db: np.ndarray,
+    dur: float,
+    title: str = "",
+    show_ylabel: bool = True,
+    show_xlabel: bool = True,
+) -> None:
+    # Subsample to <=180 frames for crisp, fast recurrence plots
+    t_frames = mel_db.shape[1]
+    if t_frames > 180:
+        idx = np.linspace(0, t_frames - 1, 180, dtype=int)
+        m = mel_db[:, idx]
+    else:
+        m = mel_db
+    # Standardize each frequency band across time so temporal transitions stand out
+    m_z = m - m.mean(axis=1, keepdims=True)
+    norms = np.linalg.norm(m_z, axis=0, keepdims=True) + 1e-8
+    m_unit = m_z / norms
+    ssm = m_unit.T @ m_unit
+    ax.imshow(
+        ssm,
+        origin="lower",
+        aspect="equal",
+        extent=[0.0, dur, 0.0, dur],
+        cmap="RdBu_r",
+        vmin=-0.8,
+        vmax=0.8,
+    )
+    if title:
+        ax.set_title(title, fontsize=8.5, fontweight="semibold", pad=3)
+    if show_ylabel:
+        ax.set_ylabel("Time (s)", fontsize=8)
+        ax.tick_params(axis="y", labelsize=7)
+    else:
+        ax.set_yticklabels([])
+    if show_xlabel:
+        ax.set_xlabel("Time (s)", fontsize=8)
+        ax.tick_params(axis="x", labelsize=7)
+    else:
+        ax.set_xticklabels([])
+
+
+def _plot_mps_panel(
+    ax: plt.Axes,
+    mel_db: np.ndarray,
+    sr: int,
+    hop: int = 256,
+    title: str = "",
+    show_ylabel: bool = True,
+    show_xlabel: bool = True,
+    max_temp_hz: float = 30.0,
+) -> None:
+    """2D Modulation Power Spectrum (Temporal Modulation Hz vs Spectral Modulation cyc/mel-band)."""
+    m_centered = mel_db - np.mean(mel_db)
+    n_mels, n_frames = m_centered.shape
+    mps = np.abs(np.fft.fftshift(np.fft.fft2(m_centered))) ** 2
+    mps_db = 10.0 * np.log10(mps + 1e-8)
+
+    frame_rate = sr / float(hop)
+    temp_freqs = np.fft.fftshift(np.fft.fftfreq(n_frames, d=1.0 / frame_rate))
+    # Express spectral modulation in cycles per octave (~13.5 mel bands per octave on 80-band 50-12k)
+    bands_per_oct = n_mels / np.log2(12000.0 / 50.0)
+    spec_freqs = np.fft.fftshift(np.fft.fftfreq(n_mels, d=1.0 / bands_per_oct))
+
+    t_mask = np.abs(temp_freqs) <= max_temp_hz
+    s_mask = (spec_freqs >= 0.0) & (spec_freqs <= 3.5)
+    sub = mps_db[np.ix_(s_mask, t_mask)]
+    vmin = float(np.percentile(sub, 15.0))
+    vmax = float(np.percentile(sub, 99.5))
+    ax.imshow(
+        sub,
+        origin="lower",
+        aspect="auto",
+        extent=[temp_freqs[t_mask][0], temp_freqs[t_mask][-1], spec_freqs[s_mask][0], spec_freqs[s_mask][-1]],
+        cmap="viridis",
+        vmin=vmin,
+        vmax=vmax,
+    )
+    if title:
+        ax.set_title(title, fontsize=8.5, fontweight="semibold", pad=3)
+    if show_ylabel:
+        ax.set_ylabel("Spec. Mod (cyc/oct)", fontsize=7.5)
+        ax.tick_params(axis="y", labelsize=7)
+    else:
+        ax.set_yticklabels([])
+    if show_xlabel:
+        ax.set_xlabel("Temp. Mod (Hz)", fontsize=7.5)
+        ax.tick_params(axis="x", labelsize=7)
+    else:
+        ax.set_xticklabels([])
+
+
+def _plot_phase_attractor(
+    ax: plt.Axes,
+    x: np.ndarray,
+    sr: int,
+    delay_samples: int = 8,
+    window_ms: float = 40.0,
+    title: str = "",
+    show_ylabel: bool = True,
+    show_xlabel: bool = True,
+) -> None:
+    """Plots a 40 ms 2D Takens delay-embedding trajectory x[n] vs x[n + tau]."""
+    win_samp = min(len(x) - delay_samples - 1, int(window_ms * 1e-3 * sr))
+    if win_samp <= 10:
+        return
+    # Center on the highest-energy 40 ms window
+    hop_s = max(1, win_samp // 4)
+    best_i, best_e = 0, -1.0
+    for start in range(0, max(1, len(x) - win_samp - delay_samples), hop_s):
+        e = float(np.mean(x[start : start + win_samp] ** 2))
+        if e > best_e:
+            best_e = e
+            best_i = start
+    seg = x[best_i : best_i + win_samp + delay_samples]
+    peak = float(np.max(np.abs(seg)) + 1e-8)
+    seg = seg / peak
+    x0 = seg[:-delay_samples]
+    x1 = seg[delay_samples:]
+    # Color trajectory over time for readability
+    n_pts = len(x0)
+    t_norm = np.linspace(0.0, 1.0, n_pts)
+    ax.plot(x0, x1, color="#555555", lw=0.45, alpha=0.45)
+    ax.scatter(x0, x1, c=t_norm, cmap="plasma", s=3.5, alpha=0.85, linewidths=0)
+    ax.set_xlim(-1.08, 1.08)
+    ax.set_ylim(-1.08, 1.08)
+    ax.set_aspect("equal", adjustable="box")
+    ax.grid(True, alpha=0.25)
+    if title:
+        ax.set_title(title, fontsize=8.5, fontweight="semibold", pad=3)
+    if show_ylabel:
+        ax.set_ylabel("x[n + tau]", fontsize=7.5)
+        ax.tick_params(axis="y", labelsize=6.5)
+    else:
+        ax.set_yticklabels([])
+    if show_xlabel:
+        ax.set_xlabel("x[n]", fontsize=7.5)
+        ax.tick_params(axis="x", labelsize=6.5)
+    else:
+        ax.set_xticklabels([])
 
 
 def _plot_spec_and_psd(
@@ -858,6 +1147,7 @@ def make_fig2_channel_specialization(
     ax_sc.set_title("Channel Feature-Space Distribution", fontsize=10, fontweight="semibold")
     ax_sc.set_xlabel("Spectral Flatness (0=Tonal, 1=Noise)", fontsize=8.5)
     ax_sc.set_ylabel("Spectral Centroid (Hz)", fontsize=8.5)
+    ax_sc.margins(x=0.22, y=0.12)
     ax_sc.grid(True, alpha=0.3)
 
     fig.suptitle("Single-Layer Channel Specialization on White Noise", fontsize=12, fontweight="bold", y=0.98)
@@ -976,9 +1266,10 @@ def make_fig4_ablations(
     if len(arch_stats) == 2:
         for idx, st in enumerate(arch_stats):
             ax = fig.add_subplot(gs[0, idx])
-            _plot_spec_and_psd(
-                ax, None, Path(st["rep_wav"]), title=st["label"],
-                show_ylabel=(idx == 0), show_xlabel=True, max_freq=14000.0,
+            x, sr = _load_mono(Path(st["rep_wav"]))
+            _plot_logmel_panel(
+                ax, x, sr, title=st["label"],
+                show_ylabel=(idx == 0), show_xlabel=True, f_max=12000.0,
             )
         ax_m = fig.add_subplot(gs[0, 2])
         x_p = np.arange(2)
@@ -1034,13 +1325,532 @@ def make_fig4_ablations(
     spd_stats = _group_stats(records, "ablations", ["speed_0.5", "speed_1.0", "speed_2.0"])
     for idx, st in enumerate(spd_stats):
         ax = fig.add_subplot(gs[2, idx])
-        _plot_spec_and_psd(
-            ax, None, Path(st["rep_wav"]),
+        x, sr = _load_mono(Path(st["rep_wav"]))
+        _plot_logmel_panel(
+            ax, x, sr,
             title=f"{st['label']} | Slow Mod: {st['mod_slow_ratio_mean']:.2f}",
-            show_ylabel=(idx == 0), show_xlabel=True, max_freq=10000.0,
+            show_ylabel=(idx == 0), show_xlabel=True, f_max=12000.0,
         )
 
     fig.suptitle("Synthesis Control & Artifact Ablations (White-Noise Seed)", fontsize=12, fontweight="bold", y=0.98)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(str(out_path), bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def make_fig_portrait_layers(
+    records: List[Dict[str, Any]],
+    out_path: Path,
+) -> Optional[Path]:
+    """
+    4-view Acoustic Complexity Portrait across contrasting network depths & coarse-to-fine schedule:
+      Row 1: Log-Mel Spectrogram (50 Hz - 12 kHz)
+      Row 2: Self-Similarity Matrix (SSM)
+      Row 3: 2D Modulation Power Spectrum (MPS)
+      Row 4: 40 ms Phase-Space Delay Attractor x[n] vs x[n + tau]
+    """
+    candidates = [
+        ("layers", "wavegram:pre_block1", "WG 1D Frontend\n(pre_block1)"),
+        ("layers", "wavegram:conv_block4", "WG Deep 2D\n(conv_block4)"),
+        ("layers", "wavegram:class", "WG Semantic\n(Synthesizer)"),
+        ("layers", "cnn14:conv_block1", "CNN14 Fine\n(conv_block1)"),
+        ("schedules", "cnn14_coarse_to_fine", "CNN14 Coarse->Fine\n(block6 -> block1)"),
+    ]
+    cols: List[Tuple[str, Path]] = []
+    for suite_name, cond_name, disp_label in candidates:
+        matches = [r for r in records if r["suite"] == suite_name and r["condition"] == cond_name]
+        if matches:
+            cols.append((disp_label, Path(matches[0]["wav_path"])))
+    if len(cols) < 2:
+        return None
+
+    n_cols = len(cols)
+    fig = plt.figure(figsize=(3.1 * n_cols, 10.2), dpi=200)
+    gs = GridSpec(4, n_cols, height_ratios=[1.2, 1.15, 1.0, 1.05], hspace=0.38, wspace=0.22, figure=fig)
+
+    for c, (label, wav_p) in enumerate(cols):
+        x, sr = _load_mono(wav_p)
+        dur = len(x) / sr
+
+        ax_mel = fig.add_subplot(gs[0, c])
+        mel_db, _ = _plot_logmel_panel(
+            ax_mel, x, sr, title=label, show_ylabel=(c == 0), show_xlabel=True, f_max=12000.0
+        )
+
+        ax_ssm = fig.add_subplot(gs[1, c])
+        _plot_ssm_panel(
+            ax_ssm, mel_db, dur=dur,
+            title="Self-Similarity (SSM)" if c == 0 else "",
+            show_ylabel=(c == 0), show_xlabel=True,
+        )
+
+        ax_mps = fig.add_subplot(gs[2, c])
+        _plot_mps_panel(
+            ax_mps, mel_db, sr=sr, hop=256,
+            title="Modulation Spectrum" if c == 0 else "",
+            show_ylabel=(c == 0), show_xlabel=True,
+        )
+
+        ax_ph = fig.add_subplot(gs[3, c])
+        _plot_phase_attractor(
+            ax_ph, x, sr=sr, delay_samples=8, window_ms=40.0,
+            title="40 ms Phase Attractor" if c == 0 else "",
+            show_ylabel=(c == 0), show_xlabel=True,
+        )
+
+    fig.suptitle(
+        "Acoustic Complexity Portrait Across Network Depth & Coarse-to-Fine Scheduling",
+        fontsize=12.5, fontweight="bold", y=0.99,
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(str(out_path), bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def make_fig_portrait_channels(
+    records: List[Dict[str, Any]],
+    out_path: Path,
+    num_exemplars: int = 4,
+) -> Optional[Path]:
+    """
+    Channel specialization portrait showing Log-Mel, Modulation Power Spectrum,
+    and Phase Attractor for 4 contrasting channels alongside the full channel scatter.
+    """
+    ch_rows = [r for r in records if r["suite"] == "channels"]
+    if len(ch_rows) < 2:
+        return None
+
+    feats = np.array([
+        [r["flatness"], r["centroid_hz"], r["temporal_nonstationarity"]]
+        for r in ch_rows
+    ], dtype=np.float64)
+    feats_z = (feats - feats.mean(axis=0)) / (feats.std(axis=0) + 1e-8)
+
+    selected_idxs: List[int] = [int(np.argmin(feats_z[:, 0]))]
+    while len(selected_idxs) < min(num_exemplars, len(ch_rows)):
+        dists = np.min(
+            np.linalg.norm(feats_z[:, None, :] - feats_z[selected_idxs][None, :, :], axis=2),
+            axis=1,
+        )
+        dists[selected_idxs] = -1.0
+        selected_idxs.append(int(np.argmax(dists)))
+
+    n_ex = len(selected_idxs)
+    fig = plt.figure(figsize=(3.0 * n_ex + 4.2, 8.2), dpi=200)
+    gs = GridSpec(
+        3, n_ex + 1,
+        width_ratios=[1.0] * n_ex + [1.5],
+        height_ratios=[1.2, 1.0, 1.05],
+        hspace=0.38, wspace=0.38, figure=fig,
+    )
+
+    for c, idx in enumerate(selected_idxs):
+        row = ch_rows[idx]
+        x, sr = _load_mono(Path(row["wav_path"]))
+
+        ax_mel = fig.add_subplot(gs[0, c])
+        mel_db, _ = _plot_logmel_panel(
+            ax_mel, x, sr,
+            title=f"{row['label']} (Cent: {row['centroid_hz']:.0f} Hz)",
+            show_ylabel=(c == 0), show_xlabel=True,
+        )
+
+        ax_mps = fig.add_subplot(gs[1, c])
+        _plot_mps_panel(
+            ax_mps, mel_db, sr=sr, hop=256,
+            title="Modulation Spectrum" if c == 0 else "",
+            show_ylabel=(c == 0), show_xlabel=True,
+        )
+
+        ax_ph = fig.add_subplot(gs[2, c])
+        _plot_phase_attractor(
+            ax_ph, x, sr=sr, delay_samples=8, window_ms=40.0,
+            title="40 ms Phase Attractor" if c == 0 else "",
+            show_ylabel=(c == 0), show_xlabel=True,
+        )
+
+    ax_sc = fig.add_subplot(gs[:, n_ex])
+    xs = [r["flatness"] for r in ch_rows]
+    ys = [r["centroid_hz"] for r in ch_rows]
+    cs = [r["temporal_nonstationarity"] for r in ch_rows]
+    sc = ax_sc.scatter(xs, ys, c=cs, cmap="viridis", s=60, alpha=0.88, edgecolors="k", linewidths=0.5)
+    cbar = fig.colorbar(sc, ax=ax_sc, pad=0.03)
+    cbar.set_label("Temporal Non-Stationarity", fontsize=8)
+
+    for idx in selected_idxs:
+        row = ch_rows[idx]
+        ax_sc.scatter([row["flatness"]], [row["centroid_hz"]], s=140, facecolors="none", edgecolors="#d62728", linewidths=1.8)
+        ax_sc.annotate(
+            row["label"], (row["flatness"], row["centroid_hz"]),
+            textcoords="offset points", xytext=(6, 4),
+            fontsize=8, fontweight="bold", color="#d62728",
+        )
+    ax_sc.set_title("Channel Feature-Space Distribution", fontsize=9.5, fontweight="semibold")
+    ax_sc.set_xlabel("Spectral Flatness (0=Tonal, 1=Noise)", fontsize=8.5)
+    ax_sc.set_ylabel("Spectral Centroid (Hz)", fontsize=8.5)
+    ax_sc.margins(x=0.22, y=0.12)
+    ax_sc.grid(True, alpha=0.3)
+
+    fig.suptitle("Individual Feature-Channel Portraits (Wavegram conv_block3)", fontsize=12, fontweight="bold", y=0.98)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(str(out_path), bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def make_fig_portrait_musical(
+    records: List[Dict[str, Any]],
+    musical_wav: Optional[Path],
+    out_path: Path,
+) -> Optional[Path]:
+    """
+    Musical-source transformation portrait (Original vs Single Fine vs Single Coarse vs Coarse->Fine):
+      Row 1: Log-Mel Spectrogram
+      Row 2: Residual Spectral Gain (Dreamed - Original dB)
+      Row 3: Self-Similarity Matrix (SSM)
+    """
+    if musical_wav is None or not musical_wav.exists():
+        return None
+    sched_order = [
+        ("musical_cnn14_single_fine", "Single Fine\n(conv_block1)"),
+        ("musical_cnn14_single_coarse", "Single Coarse\n(conv_block6)"),
+        ("musical_cnn14_coarse_to_fine", "Coarse -> Fine\n(block6 -> block1)"),
+    ]
+    items: List[Tuple[str, Path]] = [("Original Source\n(Piano Excerpt)", musical_wav)]
+    for cond, disp in sched_order:
+        matches = [r for r in records if r["suite"] == "schedules_musical" and r["condition"] == cond]
+        if matches:
+            items.append((disp, Path(matches[0]["wav_path"])))
+    if len(items) < 2:
+        return None
+
+    x_orig, sr_orig = _load_mono(musical_wav)
+    mel_orig_db, hz_pts = _compute_log_mel_db(x_orig, sr_orig, n_mels=80, hop=256, f_max=10000.0)
+
+    n_cols = len(items)
+    fig = plt.figure(figsize=(3.4 * n_cols, 7.8), dpi=200)
+    gs = GridSpec(3, n_cols, height_ratios=[1.2, 1.15, 1.15], hspace=0.38, wspace=0.22, figure=fig)
+
+    tick_freqs = [100, 300, 1000, 3000, 8000]
+    tick_pos = [float(np.argmin(np.abs(hz_pts - tf))) for tf in tick_freqs if tf < 10000.0]
+    tick_lbl = ["100", "300", "1k", "3k", "8k"][: len(tick_pos)]
+
+    for c, (label, wav_p) in enumerate(items):
+        x, sr = _load_mono(wav_p)
+        dur = len(x) / sr
+
+        ax_mel = fig.add_subplot(gs[0, c])
+        mel_db, _ = _plot_logmel_panel(
+            ax_mel, x, sr, title=label, show_ylabel=(c == 0), show_xlabel=False, f_max=10000.0
+        )
+
+        ax_diff = fig.add_subplot(gs[1, c])
+        min_t = min(mel_db.shape[1], mel_orig_db.shape[1])
+        diff_db = mel_db[:, :min_t] - mel_orig_db[:, :min_t]
+        ax_diff.imshow(
+            diff_db, origin="lower", aspect="auto",
+            extent=[0.0, dur, 0.0, float(mel_db.shape[0])],
+            cmap="RdBu_r", vmin=-18.0, vmax=18.0,
+        )
+        ax_diff.set_yticks(tick_pos)
+        if c == 0:
+            ax_diff.set_yticklabels(tick_lbl, fontsize=7)
+            ax_diff.set_ylabel("Freq (Hz)", fontsize=8)
+            ax_diff.set_title("Residual Delta (0 dB)", fontsize=8.5, fontweight="semibold", pad=3)
+        else:
+            ax_diff.set_yticklabels([])
+            ax_diff.set_title("Dreamed - Original (dB)", fontsize=8.5, fontweight="semibold", pad=3)
+        ax_diff.set_xticklabels([])
+
+        ax_ssm = fig.add_subplot(gs[2, c])
+        _plot_ssm_panel(
+            ax_ssm, mel_db, dur=dur,
+            title="Self-Similarity (SSM)" if c == 0 else "",
+            show_ylabel=(c == 0), show_xlabel=True,
+        )
+
+    fig.suptitle(
+        "Musical Source Transformation: Spectral Residual & Structural Recurrence",
+        fontsize=12, fontweight="bold", y=0.98,
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(str(out_path), bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def _plot_phase_accel_panel(
+    ax: plt.Axes,
+    x: np.ndarray,
+    sr: int,
+    title: str = "",
+    show_ylabel: bool = True,
+    show_xlabel: bool = True,
+    max_freq: float = 8000.0,
+) -> None:
+    """
+    Plots second-order STFT phase dispersion |Delta^2 phi(t, f)| in radians [0, pi],
+    weighted softly by frame magnitude so quiet background bins stay dark while active
+    phase-incoherent regions glow bright.
+    """
+    n_fft, hop = 1024, 320
+    if len(x) < n_fft + 2 * hop:
+        return
+    win = np.hanning(n_fft)
+    nf = 1 + (len(x) - n_fft) // hop
+    frames = np.stack([x[i * hop : i * hop + n_fft] * win for i in range(nf)], axis=0)
+    stft = np.fft.rfft(frames, axis=1)
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
+    f_mask = freqs <= min(sr / 2.0, max_freq)
+    stft = stft[:, f_mask]
+
+    p = stft[1:] * np.conj(stft[:-1])
+    acc = p[1:] * np.conj(p[:-1])
+    dphi = np.abs(np.angle(acc))  # (nf-2, F) in [0, pi]
+    mag = np.abs(stft[2:])
+    # Attenuate silent bins (< -35 dB relative to peak) so noise floor doesn't obscure active tones
+    mag_norm = np.clip(mag / (np.percentile(mag, 99.5) + 1e-8), 0.0, 1.0)
+    vis = dphi * (mag_norm ** 0.35)
+
+    dur = len(x) / sr
+    ax.imshow(
+        vis.T,
+        origin="lower",
+        aspect="auto",
+        extent=[0.0, dur, 0.0, float(freqs[f_mask][-1]) / 1000.0],
+        cmap="inferno",
+        vmin=0.0,
+        vmax=np.pi * 0.85,
+    )
+    if title:
+        ax.set_title(title, fontsize=8.5, fontweight="semibold", pad=3)
+    if show_ylabel:
+        ax.set_ylabel("Freq (kHz)", fontsize=8)
+        ax.tick_params(axis="y", labelsize=7)
+    else:
+        ax.set_yticklabels([])
+    if show_xlabel:
+        ax.set_xlabel("Time (s)", fontsize=8)
+        ax.tick_params(axis="x", labelsize=7)
+    else:
+        ax.set_xticklabels([])
+
+
+def make_fig_phase_modes(
+    records: List[Dict[str, Any]],
+    out_path: Path,
+) -> Optional[Path]:
+    """
+    Visual & quantitative comparison of phase regularization and reconstruction modes
+    on CNN14 Synthesizer synthesis from white noise:
+      Row 1: Log-Mel Spectrogram (50 Hz - 8 kHz)
+      Row 2: Second-Order Phase Flutter Map |Delta^2 phi(t, f)|
+      Row 3: 40 ms Phase-Space Delay Attractor x[n] vs x[n + tau]
+      Row 4: Phase Error, Spectral Flatness, Synthesizer Prob, and Envelope CV
+    """
+    order = ["phase_none", "phase_w0.5", "phase_w2.0", "phase_hybrid", "phase_gl"]
+    stats = _group_stats(records, "phase", order)
+    if not stats:
+        return None
+
+    n_cols = len(stats)
+    fig = plt.figure(figsize=(3.1 * n_cols, 10.6), dpi=200)
+    gs = GridSpec(4, n_cols, height_ratios=[1.2, 1.1, 1.05, 1.35], hspace=0.40, wspace=0.22, figure=fig)
+
+    for c, st in enumerate(stats):
+        x, sr = _load_mono(Path(st["rep_wav"]))
+
+        ax_mel = fig.add_subplot(gs[0, c])
+        _plot_logmel_panel(
+            ax_mel, x, sr,
+            title=st["label"],
+            show_ylabel=(c == 0), show_xlabel=True, f_max=8000.0,
+        )
+
+        ax_pa = fig.add_subplot(gs[1, c])
+        _plot_phase_accel_panel(
+            ax_pa, x, sr,
+            title="Phase Flutter |d2 phi|" if c == 0 else "",
+            show_ylabel=(c == 0), show_xlabel=True, max_freq=8000.0,
+        )
+
+        ax_ph = fig.add_subplot(gs[2, c])
+        _plot_phase_attractor(
+            ax_ph, x, sr=sr, delay_samples=8, window_ms=40.0,
+            title="40 ms Phase Attractor" if c == 0 else "",
+            show_ylabel=(c == 0), show_xlabel=True,
+        )
+
+    bot_gs = gs[3, :].subgridspec(1, 2, wspace=0.28)
+    x_pos = np.arange(n_cols)
+    short_labels = [s["label"].replace("\n", " ") for s in stats]
+    w = 0.36
+
+    # Left bar chart: Phase Flutter Error & Spectral Flatness
+    ax_b1 = fig.add_subplot(bot_gs[0, 0])
+    ph_m = [s["phase_error_mean"] for s in stats]
+    ph_s = [s["phase_error_std"] for s in stats]
+    fl_m = [s["flatness_mean"] for s in stats]
+    fl_s = [s["flatness_std"] for s in stats]
+    ax_b1.bar(x_pos - w / 2, ph_m, w, yerr=ph_s, capsize=3, label="Phase Flutter Error", color="#1f77b4", alpha=0.88)
+    ax_b1.bar(x_pos + w / 2, fl_m, w, yerr=fl_s, capsize=3, label="Spectral Flatness", color="#d62728", alpha=0.88)
+    ax_b1.set_title("Phase Coherence & Tonality", fontsize=9.5, fontweight="semibold")
+    ax_b1.set_xticks(x_pos)
+    ax_b1.set_xticklabels(short_labels, rotation=20, ha="right", fontsize=7.5)
+    ax_b1.legend(fontsize=8)
+    ax_b1.grid(True, axis="y", alpha=0.3)
+
+    # Right bar chart: Target Class Activation & Envelope Variation
+    ax_b2 = fig.add_subplot(bot_gs[0, 1])
+    pr_m = [s.get("synth_prob_mean", 0.0) for s in stats]
+    pr_s = [s.get("synth_prob_std", 0.0) for s in stats]
+    ev_m = [s["env_cv_mean"] for s in stats]
+    ev_s = [s["env_cv_std"] for s in stats]
+    ax_b2.bar(x_pos - w / 2, pr_m, w, yerr=pr_s, capsize=3, label="Synthesizer Prob.", color="#2ca02c", alpha=0.88)
+    ax_b2.bar(x_pos + w / 2, ev_m, w, yerr=ev_s, capsize=3, label="Envelope CV", color="#9467bd", alpha=0.88)
+    ax_b2.set_title("Semantic Retention & Dynamic Range", fontsize=9.5, fontweight="semibold")
+    ax_b2.set_xticks(x_pos)
+    ax_b2.set_xticklabels(short_labels, rotation=20, ha="right", fontsize=7.5)
+    ax_b2.legend(fontsize=8)
+    ax_b2.grid(True, axis="y", alpha=0.3)
+
+    fig.suptitle(
+        "Phase Regularization & Reconstruction Modes (CNN14 Synthesizer from White Noise)",
+        fontsize=12.5, fontweight="bold", y=0.99,
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(str(out_path), bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def make_fig_phase_coherence_bar(
+    records: List[Dict[str, Any]],
+    out_path: Path,
+) -> Optional[Path]:
+    """Standalone Phase Coherence & Tonality bar chart across phase regularization modes."""
+    order = ["phase_none", "phase_w0.5", "phase_w2.0", "phase_hybrid", "phase_gl"]
+    stats = _group_stats(records, "phase", order)
+    if not stats:
+        return None
+
+    fig, ax = plt.subplots(figsize=(5.6, 3.6), dpi=200)
+    x_pos = np.arange(len(stats))
+    short_labels = [s["label"].replace("\n", " ") for s in stats]
+    w = 0.36
+
+    ph_m = [s["phase_error_mean"] for s in stats]
+    ph_s = [s["phase_error_std"] for s in stats]
+    fl_m = [s["flatness_mean"] for s in stats]
+    fl_s = [s["flatness_std"] for s in stats]
+
+    ax.bar(x_pos - w / 2, ph_m, w, yerr=ph_s, capsize=3, label="Phase Flutter Error", color="#1f77b4", alpha=0.88)
+    ax.bar(x_pos + w / 2, fl_m, w, yerr=fl_s, capsize=3, label="Spectral Flatness", color="#d62728", alpha=0.88)
+    ax.set_title("Phase Coherence & Tonality Across Phase Modes", fontsize=10.5, fontweight="bold")
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels(short_labels, rotation=22, ha="right", fontsize=8)
+    ax.tick_params(axis="y", labelsize=8)
+    ax.legend(fontsize=8.5, frameon=True)
+    ax.grid(True, axis="y", alpha=0.3)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(str(out_path), bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+@torch.no_grad()
+def make_fig_class_transformation(
+    records: List[Dict[str, Any]],
+    musical_wav: Optional[Path],
+    out_path: Path,
+    device: torch.device,
+) -> Optional[Path]:
+    """
+    Demonstrates classifier-guided transformation on a musical source (eq_piano.m4a):
+      Row 1: Log-Mel Spectrogram
+      Row 2: Spectral Residual (Dreamed - Original dB)
+      Row 3: Top-6 PANNs CNN14 Predicted AudioSet Class Probabilities
+    """
+    if musical_wav is None or not musical_wav.exists():
+        return None
+    class_targets = ["Synthesizer", "Electric guitar", "Thunderstorm"]
+    items: List[Tuple[str, Optional[str], Path]] = [("Original\n(Piano Excerpt)", None, musical_wav)]
+    for cls_name in class_targets:
+        safe_cls = cls_name.lower().replace(" ", "_")
+        cond = f"class_morph_{safe_cls}"
+        matches = [r for r in records if r["suite"] == "classes" and r["condition"] == cond]
+        if matches:
+            items.append((f"Target:\n{cls_name}", cls_name, Path(matches[0]["wav_path"])))
+    if len(items) < 2:
+        return None
+
+    model = load_model("cnn14", sample_rate=32000, load_pretrained=True, device=device)
+    model.eval()
+
+    x_orig, sr_orig = _load_mono(musical_wav)
+    mel_orig_db, hz_pts = _compute_log_mel_db(x_orig, sr_orig, n_mels=80, hop=256, f_max=10000.0)
+    tick_freqs = [100, 300, 1000, 3000, 8000]
+    tick_pos = [float(np.argmin(np.abs(hz_pts - tf))) for tf in tick_freqs if tf < 10000.0]
+    tick_lbl = ["100", "300", "1k", "3k", "8k"][: len(tick_pos)]
+
+    n_cols = len(items)
+    fig = plt.figure(figsize=(3.8 * n_cols, 6.4), dpi=200)
+    gs = GridSpec(2, n_cols, height_ratios=[1.2, 1.35], hspace=0.42, wspace=0.72, figure=fig)
+
+    for c, (disp_title, tgt_cls, wav_p) in enumerate(items):
+        x, sr = _load_mono(wav_p)
+
+        ax_mel = fig.add_subplot(gs[0, c])
+        _plot_logmel_panel(
+            ax_mel, x, sr, title=disp_title, show_ylabel=(c == 0), show_xlabel=True, f_max=10000.0
+        )
+
+        # Row 2: Top-6 PANNs predictions on this waveform
+        t = torch.from_numpy(x.astype(np.float32)).unsqueeze(0).to(device)
+        if sr != 32000:
+            t = aF.resample(t, orig_freq=sr, new_freq=32000)
+        probs = model(t)["clipwise_output"][0]
+        topv, topi = torch.topk(probs, 6)
+        labels_top = [model.labels.get(int(i), str(int(i))) for i in topi]
+        vals_top = [float(v) for v in topv]
+        # Ensure target class is visible even if ranked below top-6
+        if tgt_cls is not None:
+            tgt_idx = model.get_class_index(tgt_cls)
+            tgt_label = model.labels.get(tgt_idx, tgt_cls)
+            if tgt_label not in labels_top:
+                labels_top[-1] = tgt_label
+                vals_top[-1] = float(probs[tgt_idx].item())
+
+        ax_bar = fig.add_subplot(gs[1, c])
+        y_pos = np.arange(len(labels_top))[::-1]
+        bar_colors = []
+        for lbl in labels_top:
+            if tgt_cls is not None and lbl.lower() == tgt_cls.lower():
+                bar_colors.append("#d62728")
+            elif any(k in lbl.lower() for k in ("piano", "keyboard")):
+                bar_colors.append("#1f77b4")
+            else:
+                bar_colors.append("#7f8c8d")
+        ax_bar.barh(y_pos, vals_top, color=bar_colors, alpha=0.88, edgecolor="k", linewidth=0.5)
+        ax_bar.set_yticks(y_pos)
+        short_lbls = [lbl if len(lbl) <= 18 else lbl[:16] + ".." for lbl in labels_top]
+        ax_bar.set_yticklabels(short_lbls, fontsize=7)
+        ax_bar.set_xlim(0.0, 1.15)
+        ax_bar.set_xlabel("PANNs Prob.", fontsize=7.5)
+        ax_bar.tick_params(axis="x", labelsize=7)
+        ax_bar.grid(True, axis="x", alpha=0.3)
+        for yp, vp in zip(y_pos, vals_top):
+            ax_bar.text(vp + 0.02, yp, f"{vp:.2f}", va="center", fontsize=6.5)
+        if c == 0:
+            ax_bar.set_title("Top-6 AudioSet Predictions", fontsize=8.5, fontweight="semibold", pad=3)
+
+    fig.suptitle(
+        "Classifier-Guided Transformation on Piano Excerpt (Red = Target Class, Blue = Piano/Keyboard)",
+        fontsize=12, fontweight="bold", y=0.99,
+    )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(str(out_path), bbox_inches="tight")
     plt.close(fig)
@@ -1108,8 +1918,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--suites", nargs="+",
-        default=["layers", "channels", "schedules", "ablations"],
-        choices=["layers", "channels", "schedules", "ablations"],
+        default=["layers", "channels", "schedules", "ablations", "phase", "classes"],
+        choices=["layers", "channels", "schedules", "ablations", "phase", "classes"],
         help="Which evaluation suites to run.",
     )
     parser.add_argument(
@@ -1203,6 +2013,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             title_suffix=" (Musical Source)",
         ),
         make_fig4_ablations(records, fig_dir / "fig4_control_ablations.png"),
+        make_fig_portrait_layers(records, fig_dir / "fig_portrait_layers.png"),
+        make_fig_portrait_channels(records, fig_dir / "fig_portrait_channels.png"),
+        make_fig_portrait_musical(records, musical_wav, fig_dir / "fig_portrait_musical_schedules.png"),
+        make_fig_phase_modes(records, fig_dir / "fig_phase_modes.png"),
+        make_fig_phase_coherence_bar(records, fig_dir / "fig_phase_coherence_bar.png"),
+        make_fig_class_transformation(records, musical_wav, fig_dir / "fig_class_transformation.png", device),
     ]
     print("\nGenerated figures:")
     for p in generated:
