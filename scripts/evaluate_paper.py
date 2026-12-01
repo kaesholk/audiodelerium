@@ -1,11 +1,14 @@
 """
-Reproducible Evaluation & Publication Figure Generator for AudioDelerium / AudioDelerium.
+Reproducible Evaluation & Publication Figure Generator for AudioDelirium / AudioDelirium.
 
 Runs controlled white-noise (and optional musical-source) probing experiments across:
   1. layers    - Layer-wise receptive field / spectral-temporal atlas (Wavegram & CNN14)
   2. channels  - Single-layer channel specialization scatter & contrasting examples
   3. schedules - Coarse-to-fine (conv_block6 -> conv_block1) vs. single-layer & fine-to-coarse
   4. ablations - Wavegram vs. CNN14, frequency conditioning (linear/log/harmonic), varispeed
+  5. phase     - Phase continuity regularization & Griffin-Lim reconstruction modes
+  6. classes   - Classifier-guided AudioSet transformation on musical source
+  7. ducking   - Phase-regularized spectral ducking / sidechain mechanism on 808 drum loop
 
 Outputs:
   - Raw audio files & per-run summaries in <out_dir>/runs/...
@@ -31,6 +34,7 @@ import csv
 from fractions import Fraction
 import json
 import random
+import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import warnings
@@ -45,8 +49,8 @@ import soundfile as sf
 import torch
 import torchaudio.functional as aF
 
-from audiodelerium.engine import AudioDeleriumEngine, load_audio
-from audiodelerium.panns import load_model
+from audiodelirium.engine import AudioDeliriumEngine, load_audio, phase_continuity_loss
+from audiodelirium.panns import load_model
 
 
 # ---------------------------------------------------------------------------
@@ -80,6 +84,19 @@ def ensure_musical_excerpt_wav(src_path: Path, dest_path: Path, max_duration_s: 
     if not dest_path.exists() or sf.info(str(dest_path)).frames != max_samples:
         excerpt = data[:max_samples].astype(np.float32)
         sf.write(str(dest_path), excerpt, sr, subtype="PCM_16")
+    return dest_path
+
+
+def ensure_drum_loop_wav(src_path: Path, dest_path: Path) -> Path:
+    """Preserves the full drum loop WAV inside <out_dir>/inputs for reproducible ducking analysis."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if src_path.suffix.lower() == ".wav":
+        if not dest_path.exists() or dest_path.stat().st_size != src_path.stat().st_size:
+            shutil.copy2(str(src_path), str(dest_path))
+    else:
+        data, sr = load_audio(src_path)
+        if not dest_path.exists() or sf.info(str(dest_path)).frames != len(data):
+            sf.write(str(dest_path), data.astype(np.float32), sr, subtype="PCM_16")
     return dest_path
 
 
@@ -342,6 +359,8 @@ def build_experiment_jobs(
     probe_cutoff: float,
     channel_layer: str,
     channels: List[int],
+    drum_wav: Optional[Path] = None,
+    ducking_steps: int = 50,
 ) -> List[Dict[str, Any]]:
     jobs: List[Dict[str, Any]] = []
 
@@ -574,6 +593,37 @@ def build_experiment_jobs(
                 "lr": 0.005,
             })
 
+    if "ducking" in suites and drum_wav is not None and drum_wav.exists():
+        ducking_configs = [
+            ("duck_cnn14_pw0", "CNN14 pw=0", "cnn14", "conv_block1", 0.0, 0.005),
+            ("duck_cnn14_pw5", "CNN14 pw=5", "cnn14", "conv_block1", 5.0, 0.005),
+            ("duck_wavegram_pw0", "Wavegram pw=0", "wavegram", "pre_block1", 0.0, 0.001),
+            ("duck_wavegram_pw5", "Wavegram pw=5", "wavegram", "pre_block1", 5.0, 0.001),
+        ]
+        for cond, label, mtype, layer_arg, pw, lr in ducking_configs:
+            jobs.append({
+                "suite": "ducking",
+                "condition": cond,
+                "label": label,
+                "model_type": mtype,
+                "seed": seeds[0],
+                "input_wav": drum_wav,
+                "init_noise": False,
+                "orig_mix": 1.0,
+                "layer": layer_arg,
+                "layer_schedule": None,
+                "target_class": None,
+                "channel": None,
+                "freq_scale": "log",
+                "freq_cutoff": None,
+                "f0": "A2",
+                "speed": -2.5,
+                "phase_mode": "original",
+                "phase_weight": pw,
+                "steps": ducking_steps,
+                "lr": lr,
+            })
+
     return jobs
 
 
@@ -584,7 +634,7 @@ def run_jobs(
     skip_existing: bool = True,
     figures_only: bool = False,
 ) -> List[Dict[str, Any]]:
-    engine = None if figures_only else AudioDeleriumEngine(device=device)
+    engine = None if figures_only else AudioDeliriumEngine(device=device)
     records: List[Dict[str, Any]] = []
 
     for i, job in enumerate(jobs, start=1):
@@ -1253,15 +1303,17 @@ def make_fig3_layer_scheduling(
 def make_fig4_ablations(
     records: List[Dict[str, Any]],
     out_path: Path,
+    include_freq_scale: bool = True,
 ) -> Optional[Path]:
     ab_rows = [r for r in records if r["suite"] == "ablations"]
     if not ab_rows:
         return None
 
-    fig = plt.figure(figsize=(13.5, 9.0), dpi=200)
-    gs = GridSpec(3, 3, hspace=0.45, wspace=0.28, figure=fig)
+    n_rows = 3 if include_freq_scale else 2
+    fig = plt.figure(figsize=(13.5, 3.0 * n_rows), dpi=200)
+    gs = GridSpec(n_rows, 3, hspace=0.45, wspace=0.28, figure=fig)
 
-    # Row 1: Architecture Comparison (CNN14 vs Wavegram + metrics)
+    # Row 0: Architecture Comparison (CNN14 vs Wavegram + metrics)
     arch_stats = _group_stats(records, "ablations", ["arch_cnn14", "arch_wavegram"])
     if len(arch_stats) == 2:
         for idx, st in enumerate(arch_stats):
@@ -1292,39 +1344,41 @@ def make_fig4_ablations(
         ax_m.legend(fontsize=7.5)
         ax_m.grid(True, axis="y", alpha=0.3)
 
-    # Row 2: Spectral Conditioning PSD Overlay + Harmonic Ratio
-    scale_stats = _group_stats(records, "ablations", ["scale_linear", "scale_log", "scale_harmonic"])
-    if scale_stats:
-        ax_psd = fig.add_subplot(gs[1, :2])
-        palette = {"scale_linear": "#1f77b4", "scale_log": "#ff7f0e", "scale_harmonic": "#2ca02c"}
-        for st in scale_stats:
-            x, sr = _load_mono(Path(st["rep_wav"]))
-            freqs, psd = signal.welch(x, fs=sr, nperseg=4096)
-            psd_db = 10.0 * np.log10(psd + 1e-12)
-            mask = freqs <= 6000.0
-            ax_psd.plot(freqs[mask], psd_db[mask], label=st["label"], color=palette.get(st["condition"], "k"), lw=1.4)
-        for k in range(1, 15):
-            ax_psd.axvline(k * 110.0, color="#2ca02c", ls=":", lw=0.7, alpha=0.45)
-        ax_psd.set_title("Frequency Conditioning PSD (Dotted lines = k * 110 Hz harmonics)", fontsize=9.5, fontweight="semibold")
-        ax_psd.set_xlabel("Frequency (Hz)", fontsize=8)
-        ax_psd.set_ylabel("Power Spectral Density (dB)", fontsize=8)
-        ax_psd.legend(fontsize=8)
-        ax_psd.grid(True, alpha=0.25)
+    # Optional Row 1: Spectral Conditioning PSD Overlay + Harmonic Ratio
+    if include_freq_scale:
+        scale_stats = _group_stats(records, "ablations", ["scale_linear", "scale_log", "scale_harmonic"])
+        if scale_stats:
+            ax_psd = fig.add_subplot(gs[1, :2])
+            palette = {"scale_linear": "#1f77b4", "scale_log": "#ff7f0e", "scale_harmonic": "#2ca02c"}
+            for st in scale_stats:
+                x, sr = _load_mono(Path(st["rep_wav"]))
+                freqs, psd = signal.welch(x, fs=sr, nperseg=4096)
+                psd_db = 10.0 * np.log10(psd + 1e-12)
+                mask = freqs <= 6000.0
+                ax_psd.plot(freqs[mask], psd_db[mask], label=st["label"], color=palette.get(st["condition"], "k"), lw=1.4)
+            for k in range(1, 15):
+                ax_psd.axvline(k * 110.0, color="#2ca02c", ls=":", lw=0.7, alpha=0.45)
+            ax_psd.set_title("Frequency Conditioning PSD (Dotted lines = k * 110 Hz harmonics)", fontsize=9.5, fontweight="semibold")
+            ax_psd.set_xlabel("Frequency (Hz)", fontsize=8)
+            ax_psd.set_ylabel("Power Spectral Density (dB)", fontsize=8)
+            ax_psd.legend(fontsize=8)
+            ax_psd.grid(True, alpha=0.25)
 
-        ax_h = fig.add_subplot(gs[1, 2])
-        xp = np.arange(len(scale_stats))
-        vals = [s["harmonic_ratio_a2_mean"] for s in scale_stats]
-        stds = [s["harmonic_ratio_a2_std"] for s in scale_stats]
-        ax_h.bar(xp, vals, yerr=stds, capsize=3, color=[palette.get(s["condition"], "gray") for s in scale_stats], alpha=0.85)
-        ax_h.set_xticks(xp)
-        ax_h.set_xticklabels([s["label"].replace("Scale: ", "") for s in scale_stats], fontsize=8)
-        ax_h.set_title("A2 Harmonic Energy Fraction", fontsize=9.5, fontweight="semibold")
-        ax_h.grid(True, axis="y", alpha=0.3)
+            ax_h = fig.add_subplot(gs[1, 2])
+            xp = np.arange(len(scale_stats))
+            vals = [s["harmonic_ratio_a2_mean"] for s in scale_stats]
+            stds = [s["harmonic_ratio_a2_std"] for s in scale_stats]
+            ax_h.bar(xp, vals, yerr=stds, capsize=3, color=[palette.get(s["condition"], "gray") for s in scale_stats], alpha=0.85)
+            ax_h.set_xticks(xp)
+            ax_h.set_xticklabels([s["label"].replace("Scale: ", "") for s in scale_stats], fontsize=8)
+            ax_h.set_title("A2 Harmonic Energy Fraction", fontsize=9.5, fontweight="semibold")
+            ax_h.grid(True, axis="y", alpha=0.3)
 
-    # Row 3: Varispeed Time Pyramids (0.5x vs 1.0x vs 2.0x)
+    # Bottom Row: Varispeed Time Pyramids (0.5x vs 1.0x vs 2.0x)
+    speed_row = 2 if include_freq_scale else 1
     spd_stats = _group_stats(records, "ablations", ["speed_0.5", "speed_1.0", "speed_2.0"])
     for idx, st in enumerate(spd_stats):
-        ax = fig.add_subplot(gs[2, idx])
+        ax = fig.add_subplot(gs[speed_row, idx])
         x, sr = _load_mono(Path(st["rep_wav"]))
         _plot_logmel_panel(
             ax, x, sr,
@@ -1342,13 +1396,14 @@ def make_fig4_ablations(
 def make_fig_portrait_layers(
     records: List[Dict[str, Any]],
     out_path: Path,
+    log_mel_only: bool = False,
 ) -> Optional[Path]:
     """
-    4-view Acoustic Complexity Portrait across contrasting network depths & coarse-to-fine schedule:
+    Acoustic Complexity Portrait across contrasting network depths & coarse-to-fine schedule:
       Row 1: Log-Mel Spectrogram (50 Hz - 12 kHz)
-      Row 2: Self-Similarity Matrix (SSM)
-      Row 3: 2D Modulation Power Spectrum (MPS)
-      Row 4: 40 ms Phase-Space Delay Attractor x[n] vs x[n + tau]
+      Row 2: Self-Similarity Matrix (SSM) [omitted when log_mel_only=True]
+      Row 3: 2D Modulation Power Spectrum (MPS) [omitted when log_mel_only=True]
+      Row 4: 40 ms Phase-Space Delay Attractor x[n] vs x[n + tau] [omitted when log_mel_only=True]
     """
     candidates = [
         ("layers", "wavegram:pre_block1", "WG 1D Frontend\n(pre_block1)"),
@@ -1366,8 +1421,12 @@ def make_fig_portrait_layers(
         return None
 
     n_cols = len(cols)
-    fig = plt.figure(figsize=(3.1 * n_cols, 10.2), dpi=200)
-    gs = GridSpec(4, n_cols, height_ratios=[1.2, 1.15, 1.0, 1.05], hspace=0.38, wspace=0.22, figure=fig)
+    if log_mel_only:
+        fig = plt.figure(figsize=(3.0 * n_cols, 3.8), dpi=200)
+        gs = GridSpec(1, n_cols, wspace=0.20, top=0.75, bottom=0.14, figure=fig)
+    else:
+        fig = plt.figure(figsize=(3.1 * n_cols, 10.2), dpi=200)
+        gs = GridSpec(4, n_cols, height_ratios=[1.2, 1.15, 1.0, 1.05], hspace=0.38, wspace=0.22, figure=fig)
 
     for c, (label, wav_p) in enumerate(cols):
         x, sr = _load_mono(wav_p)
@@ -1377,31 +1436,39 @@ def make_fig_portrait_layers(
         mel_db, _ = _plot_logmel_panel(
             ax_mel, x, sr, title=label, show_ylabel=(c == 0), show_xlabel=True, f_max=12000.0
         )
+        if log_mel_only:
+            ax_mel.set_box_aspect(1.0)
 
-        ax_ssm = fig.add_subplot(gs[1, c])
-        _plot_ssm_panel(
-            ax_ssm, mel_db, dur=dur,
-            title="Self-Similarity (SSM)" if c == 0 else "",
-            show_ylabel=(c == 0), show_xlabel=True,
-        )
+        if not log_mel_only:
+            ax_ssm = fig.add_subplot(gs[1, c])
+            _plot_ssm_panel(
+                ax_ssm, mel_db, dur=dur,
+                title="Self-Similarity (SSM)" if c == 0 else "",
+                show_ylabel=(c == 0), show_xlabel=True,
+            )
 
-        ax_mps = fig.add_subplot(gs[2, c])
-        _plot_mps_panel(
-            ax_mps, mel_db, sr=sr, hop=256,
-            title="Modulation Spectrum" if c == 0 else "",
-            show_ylabel=(c == 0), show_xlabel=True,
-        )
+            ax_mps = fig.add_subplot(gs[2, c])
+            _plot_mps_panel(
+                ax_mps, mel_db, sr=sr, hop=256,
+                title="Modulation Spectrum" if c == 0 else "",
+                show_ylabel=(c == 0), show_xlabel=True,
+            )
 
-        ax_ph = fig.add_subplot(gs[3, c])
-        _plot_phase_attractor(
-            ax_ph, x, sr=sr, delay_samples=8, window_ms=40.0,
-            title="40 ms Phase Attractor" if c == 0 else "",
-            show_ylabel=(c == 0), show_xlabel=True,
-        )
+            ax_ph = fig.add_subplot(gs[3, c])
+            _plot_phase_attractor(
+                ax_ph, x, sr=sr, delay_samples=8, window_ms=40.0,
+                title="40 ms Phase Attractor" if c == 0 else "",
+                show_ylabel=(c == 0), show_xlabel=True,
+            )
 
+    title_txt = (
+        "Log-Mel Spectrograms Across Network Depth & Coarse-to-Fine Scheduling"
+        if log_mel_only
+        else "Acoustic Complexity Portrait Across Network Depth & Coarse-to-Fine Scheduling"
+    )
     fig.suptitle(
-        "Acoustic Complexity Portrait Across Network Depth & Coarse-to-Fine Scheduling",
-        fontsize=12.5, fontweight="bold", y=0.99,
+        title_txt,
+        fontsize=12.5, fontweight="bold", y=0.97 if log_mel_only else 0.99,
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(str(out_path), bbox_inches="tight")
@@ -1857,6 +1924,671 @@ def make_fig_class_transformation(
     return out_path
 
 
+DUCKING_BANDS: List[Tuple[str, str, float, float]] = [
+    ("low", "Low (30-150 Hz)", 30.0, 150.0),
+    ("mid", "Mid (150 Hz-2 kHz)", 150.0, 2000.0),
+    ("high", "High (2-12 kHz)", 2000.0, 12000.0),
+]
+
+
+def _align_to_reference(wav_path: Path, target_sr: int, target_len: int) -> np.ndarray:
+    """Loads a WAV as mono float64 and resamples/pads/trims to match reference sr and length."""
+    x, sr = _load_mono(wav_path)
+    if sr != target_sr:
+        frac = Fraction(target_sr / sr).limit_denominator(512)
+        xt = torch.from_numpy(x.astype(np.float32)).unsqueeze(0)
+        if frac.numerator != frac.denominator:
+            xt = aF.resample(xt, orig_freq=frac.denominator, new_freq=frac.numerator)
+        x = xt.squeeze(0).numpy().astype(np.float64)
+    if len(x) > target_len:
+        x = x[:target_len]
+    elif len(x) < target_len:
+        x = np.pad(x, (0, target_len - len(x)))
+    return x
+
+
+def _bandpass_zero_phase(
+    x: np.ndarray,
+    sr: int,
+    lo_hz: float,
+    hi_hz: float,
+    order: int = 4,
+) -> np.ndarray:
+    """Applies a zero-phase Butterworth bandpass filter safely below Nyquist."""
+    nyq = sr / 2.0
+    lo = max(5.0, float(lo_hz))
+    hi = min(float(hi_hz), nyq - 100.0)
+    if hi <= lo + 1.0:
+        return np.zeros_like(x)
+    sos = signal.butter(order, [lo, hi], btype="band", fs=sr, output="sos")
+    return signal.sosfiltfilt(sos, x)
+
+
+def _short_time_rms(x: np.ndarray, win: int = 512, hop: int = 128) -> np.ndarray:
+    """Computes frame-aligned short-time RMS envelope using uniform sliding windows."""
+    if len(x) < win:
+        x = np.pad(x, (0, win - len(x)))
+    frames = np.lib.stride_tricks.sliding_window_view(x, win)[::hop]
+    return np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12)
+
+
+def _detect_kick_onsets(
+    orig_x: np.ndarray,
+    sr: int,
+    win: int = 512,
+    hop: int = 128,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Detects distinct 808 kick onset frames from the 30-150 Hz band envelope."""
+    low_x = _bandpass_zero_phase(orig_x, sr, 30.0, 150.0)
+    env = _short_time_rms(low_x, win=win, hop=hop)
+    t_env = (np.arange(len(env)) * hop + win / 2.0) / float(sr)
+
+    min_peak_dist = max(1, int(round(0.30 * sr / hop)))
+    peak_height = max(0.04, 0.25 * float(np.max(env)))
+    peaks, _ = signal.find_peaks(env, height=peak_height, distance=min_peak_dist)
+
+    min_onset_sep = max(1, int(round(0.25 * sr / hop)))
+    lookback = max(1, int(round(0.08 * sr / hop)))
+    onsets: List[int] = []
+    for pk in peaks:
+        thr = 0.15 * env[pk]
+        j = int(pk)
+        min_j = max(0, int(pk) - lookback)
+        while j > min_j and env[j] > thr:
+            j -= 1
+        if not onsets or (j - onsets[-1]) >= min_onset_sep:
+            onsets.append(j)
+    return np.array(onsets, dtype=int), env, t_env
+
+
+def _waveform_headroom_stats(x: np.ndarray) -> Dict[str, float]:
+    """Computes crest factor and clipping / clamp-limit proximity diagnostics."""
+    rms = float(np.sqrt(np.mean(x ** 2) + 1e-12))
+    peak = float(np.max(np.abs(x)) + 1e-12)
+    crest_db = float(20.0 * np.log10(peak / rms))
+    near_clamp_pct = float(np.mean(np.abs(x) >= 0.94) * 100.0)
+    near_peak_pct = float(np.mean(np.abs(x) >= 0.99 * peak) * 100.0)
+    hi = np.abs(x) >= 0.90 * peak
+    flat_top_runs = int(np.sum(hi[:-1] & hi[1:] & (np.abs(np.diff(x)) < 1e-4))) if len(x) > 1 else 0
+    return {
+        "rms": rms,
+        "peak": peak,
+        "crest_db": crest_db,
+        "near_clamp_pct": near_clamp_pct,
+        "near_peak_pct": near_peak_pct,
+        "flat_top_runs": flat_top_runs,
+    }
+
+
+def _compute_phase_band_weights_and_grad(
+    orig_x: np.ndarray,
+    sr: int,
+    speed_factor: float = 0.4,
+) -> Dict[str, Any]:
+    """
+    Measures how phase_continuity_loss concentrates |p_t||p_{t+1}| weight and gradient
+    energy onto kick windows at the optimization sample rate (32 kHz * speed_factor).
+    """
+    target_sr = 32000
+    ratio = target_sr / (sr * speed_factor)
+    frac = Fraction(ratio).limit_denominator(512)
+    xt = torch.from_numpy(orig_x.astype(np.float32)).unsqueeze(0)
+    w32 = aF.resample(xt, orig_freq=frac.denominator, new_freq=frac.numerator) if frac.numerator != frac.denominator else xt
+    w32 = w32.clone().detach().requires_grad_(True)
+
+    win = torch.hann_window(1024, periodic=True)
+    stft = torch.stft(
+        w32,
+        n_fft=1024,
+        hop_length=320,
+        window=win,
+        center=True,
+        pad_mode="reflect",
+        return_complex=True,
+    ).unsqueeze(1).transpose(2, 3)
+    r, i = stft.real, stft.imag
+    loss_ph = phase_continuity_loss(r, i)
+    grad = torch.autograd.grad(loss_ph, w32)[0].squeeze(0).detach().numpy()
+
+    with torch.no_grad():
+        r0, i0 = r[:, :, :-1, :], i[:, :, :-1, :]
+        r1, i1 = r[:, :, 1:, :], i[:, :, 1:, :]
+        pr = r1 * r0 + i1 * i0
+        pi_ = i1 * r0 - r1 * i0
+        pr0, pi0 = pr[:, :, :-1, :], pi_[:, :, :-1, :]
+        pr1, pi1 = pr[:, :, 1:, :], pi_[:, :, 1:, :]
+        mag0 = torch.sqrt(pr0.pow(2) + pi0.pow(2) + 1e-12)
+        mag1 = torch.sqrt(pr1.pow(2) + pi1.pow(2) + 1e-12)
+        mag_prod = (mag0 * mag1).squeeze(0).squeeze(0).numpy()  # (T-2, F)
+
+    freqs_opt = np.fft.rfftfreq(1024, d=1.0 / target_sr)
+    freqs_playback = freqs_opt / speed_factor
+    total_w = float(mag_prod.sum() + 1e-12)
+    phase_weight_fracs: Dict[str, float] = {}
+    for bkey, _, lo, hi in DUCKING_BANDS:
+        # Include <30 Hz bins inside low band because speed_factor=0.4 shifts 54 Hz down to ~21.6 Hz
+        lo_eff = 0.0 if bkey == "low" else lo
+        m = (freqs_playback >= lo_eff) & (freqs_playback < hi)
+        phase_weight_fracs[bkey] = float(mag_prod[:, m].sum() / total_w)
+
+    # Kick vs inter-kick gradient RMS at optimization sample rate
+    w_np = w32.detach().squeeze(0).numpy()
+    low_opt = _bandpass_zero_phase(w_np, target_sr, max(8.0, 30.0 * speed_factor), 150.0 * speed_factor)
+    k_win = 1600
+    k_env = np.sqrt(np.convolve(low_opt ** 2, np.ones(k_win) / k_win, mode="same") + 1e-12)
+    is_kick = k_env > np.percentile(k_env, 75)
+    is_quiet = k_env < np.percentile(k_env, 25)
+    g_kick = float(np.sqrt(np.mean(grad[is_kick] ** 2) + 1e-18))
+    g_quiet = float(np.sqrt(np.mean(grad[is_quiet] ** 2) + 1e-18))
+
+    # Original audio PSD band energy fractions
+    f_psd, pxx = signal.welch(orig_x, fs=sr, nperseg=min(16384, len(orig_x)))
+    tot_pwr = float(np.trapz(pxx, f_psd) + 1e-15)
+    psd_fracs: Dict[str, float] = {}
+    for bkey, _, lo, hi in DUCKING_BANDS:
+        m = (f_psd >= lo) & (f_psd < min(hi, sr / 2.0 - 50.0))
+        psd_fracs[bkey] = float(np.trapz(pxx[m], f_psd[m]) / tot_pwr) if np.any(m) else 0.0
+
+    return {
+        "speed_factor": speed_factor,
+        "initial_phase_loss": float(loss_ph.item()),
+        "phase_weight_frac": phase_weight_fracs,
+        "psd_power_frac": psd_fracs,
+        "grad_phase_rms_kick": g_kick,
+        "grad_phase_rms_quiet": g_quiet,
+        "grad_phase_kick_quiet_ratio": float(g_kick / (g_quiet + 1e-18)),
+        "psd_freqs": f_psd,
+        "psd_vals": pxx,
+    }
+
+
+def _analyze_signal_bands(
+    x: np.ndarray,
+    sr: int,
+    onsets: np.ndarray,
+    orig_low_env: np.ndarray,
+    win: int = 512,
+    hop: int = 128,
+    pre_ms: float = 100.0,
+    post_ms: float = 350.0,
+) -> Dict[str, Any]:
+    """Computes headroom, 3-band short-time RMS envelopes, and peri-kick averages for one waveform."""
+    pre_f = max(1, int(round(pre_ms * 1e-3 * sr / hop)))
+    post_f = max(1, int(round(post_ms * 1e-3 * sr / hop)))
+    kick_end_f = pre_f + max(1, int(round(150.0 * 1e-3 * sr / hop)))
+
+    headroom = _waveform_headroom_stats(x)
+    band_data: Dict[str, Any] = {}
+    band_powers: Dict[str, float] = {}
+
+    for bkey, _, lo, hi in DUCKING_BANDS:
+        bx = _bandpass_zero_phase(x, sr, lo, hi)
+        env = _short_time_rms(bx, win=win, hop=hop)
+        min_len = min(len(env), len(orig_low_env))
+        corr = float(np.corrcoef(orig_low_env[:min_len], env[:min_len])[0, 1]) if np.std(env[:min_len]) > 1e-12 else 0.0
+
+        epochs = np.array([
+            env[on - pre_f : on + post_f]
+            for on in onsets
+            if (on - pre_f) >= 0 and (on + post_f) <= len(env)
+        ])
+        if len(epochs) == 0:
+            avg_env = np.full(pre_f + post_f, float(np.mean(env)), dtype=np.float64)
+        else:
+            avg_env = epochs.mean(axis=0)
+
+        pre_rms = float(np.mean(avg_env[:pre_f]) + 1e-12)
+        kick_rms = float(np.mean(avg_env[pre_f:kick_end_f]) + 1e-12)
+        tail_rms = float(np.mean(avg_env[kick_end_f:]) + 1e-12)
+        avg_rel_db = 20.0 * np.log10(np.maximum(avg_env, 1e-12) / pre_rms)
+        kick_vs_pre_db = float(20.0 * np.log10(kick_rms / pre_rms))
+        b_rms = float(np.sqrt(np.mean(bx ** 2) + 1e-12))
+        band_powers[bkey] = b_rms ** 2
+
+        band_data[bkey] = {
+            "band_rms": b_rms,
+            "pre_rms": pre_rms,
+            "kick_rms": kick_rms,
+            "tail_rms": tail_rms,
+            "kick_vs_pre_db": kick_vs_pre_db,
+            "corr_with_orig_kick": corr,
+            "env": env,
+            "peri_rms": avg_env,
+            "peri_rel_db": avg_rel_db,
+        }
+
+    tot_band_pwr = sum(band_powers.values()) + 1e-15
+    for bkey in band_data:
+        band_data[bkey]["band_energy_share"] = float(band_powers[bkey] / tot_band_pwr)
+
+    return {
+        "headroom": headroom,
+        "bands": band_data,
+    }
+
+
+def compute_ducking_report(
+    records: List[Dict[str, Any]],
+    drum_wav: Optional[Path],
+    out_dir: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Analyzes the phase-regularized ducking/sidechain suite across Original, Final Mix,
+    and Isolated Neural Residual in Low (30-150 Hz), Mid (150 Hz-2 kHz), and High (2-12 kHz) bands.
+    """
+    duck_rows = [r for r in records if r["suite"] == "ducking"]
+    if not duck_rows or drum_wav is None or not drum_wav.exists():
+        return None
+
+    orig_x, sr = _load_mono(drum_wav)
+    win, hop = 512, 128
+    onsets, orig_low_env, t_env = _detect_kick_onsets(orig_x, sr, win=win, hop=hop)
+    pre_f = max(1, int(round(100.0 * 1e-3 * sr / hop)))
+    post_f = max(1, int(round(350.0 * 1e-3 * sr / hop)))
+    rel_ms = (np.arange(-pre_f, post_f) * hop) / float(sr) * 1000.0
+
+    mech = _compute_phase_band_weights_and_grad(orig_x, sr, speed_factor=0.4)
+    orig_stats = _analyze_signal_bands(orig_x, sr, onsets, orig_low_env, win=win, hop=hop)
+
+    cond_order = ["duck_cnn14_pw0", "duck_cnn14_pw5", "duck_wavegram_pw0", "duck_wavegram_pw5"]
+    runs: Dict[str, Any] = {}
+    for cond in cond_order:
+        matches = [r for r in duck_rows if r["condition"] == cond]
+        if not matches:
+            continue
+        wav_p = Path(matches[0]["wav_path"])
+        res_p = wav_p.parent / "dream_residual.wav"
+        mix_x = _align_to_reference(wav_p, sr, len(orig_x))
+        mix_stats = _analyze_signal_bands(mix_x, sr, onsets, orig_low_env, win=win, hop=hop)
+        res_stats = None
+        if res_p.exists():
+            res_x = _align_to_reference(res_p, sr, len(orig_x))
+            res_stats = _analyze_signal_bands(res_x, sr, onsets, orig_low_env, win=win, hop=hop)
+        runs[cond] = {
+            "label": matches[0]["label"],
+            "model_type": matches[0]["model_type"],
+            "wav_path": str(wav_p),
+            "residual_path": str(res_p) if res_p.exists() else None,
+            "mix": mix_stats,
+            "residual": res_stats,
+        }
+
+    if not runs:
+        return None
+
+    report = {
+        "drum_wav": str(drum_wav),
+        "sample_rate": int(sr),
+        "duration_s": float(len(orig_x) / sr),
+        "num_kicks_detected": int(len(onsets)),
+        "t_env": t_env,
+        "rel_ms": rel_ms,
+        "orig_low_env": orig_low_env,
+        "mechanism": mech,
+        "original": orig_stats,
+        "runs": runs,
+    }
+
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        def _strip_arrays(stats_obj: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+            if stats_obj is None:
+                return None
+            return {
+                "headroom": stats_obj["headroom"],
+                "bands": {
+                    bk: {
+                        k: v for k, v in bdict.items()
+                        if k not in ("env", "peri_rms", "peri_rel_db")
+                    }
+                    for bk, bdict in stats_obj["bands"].items()
+                },
+            }
+
+        serializable = {
+            "drum_wav": report["drum_wav"],
+            "sample_rate": report["sample_rate"],
+            "duration_s": report["duration_s"],
+            "num_kicks_detected": report["num_kicks_detected"],
+            "mechanism": {
+                k: v for k, v in mech.items()
+                if k not in ("psd_freqs", "psd_vals")
+            },
+            "original": _strip_arrays(orig_stats),
+            "runs": {
+                cond: {
+                    "label": rdata["label"],
+                    "model_type": rdata["model_type"],
+                    "wav_path": rdata["wav_path"],
+                    "residual_path": rdata["residual_path"],
+                    "mix": _strip_arrays(rdata["mix"]),
+                    "residual": _strip_arrays(rdata["residual"]),
+                }
+                for cond, rdata in runs.items()
+            },
+        }
+        with open(out_dir / "ducking_analysis.json", "w", encoding="utf-8") as f:
+            json.dump(serializable, f, indent=2)
+        print(f"Saved ducking analysis report to: {out_dir / 'ducking_analysis.json'}")
+
+    return report
+
+
+def _plot_ducking_residual_traces(
+    fig: plt.Figure,
+    parent_spec: Any,
+    report: Dict[str, Any],
+) -> None:
+    """Plots stacked CNN14 and Wavegram isolated-residual 2-12 kHz RMS traces over a 4s excerpt."""
+    runs = report["runs"]
+    t_env = report["t_env"]
+    orig_low_env = report["orig_low_env"]
+
+    ts_gs = parent_spec.subgridspec(2, 1, hspace=0.28)
+    t_lo, t_hi = 0.3, min(4.3, float(t_env[-1]))
+    t_mask = (t_env >= t_lo) & (t_env <= t_hi)
+
+    pair_specs = [
+        ("CNN14 (conv_block1) Isolated Residual 2-12 kHz", "duck_cnn14_pw0", "duck_cnn14_pw5", True),
+        ("Wavegram (pre_block1) Isolated Residual 2-12 kHz", "duck_wavegram_pw0", "duck_wavegram_pw5", False),
+    ]
+    for sub_i, (sub_title, c0, c5, hide_x) in enumerate(pair_specs):
+        ax_t = fig.add_subplot(ts_gs[sub_i, 0])
+        ax_k = ax_t.twinx()
+        ax_k.fill_between(
+            t_env[t_mask], 0.0, orig_low_env[t_mask],
+            color="#888888", alpha=0.24, label="Kick (30–150 Hz)",
+        )
+        ax_k.set_ylim(0.0, float(np.max(orig_low_env[t_mask]) * 1.15 + 1e-6))
+        ax_k.set_ylabel("Kick RMS", fontsize=7.5, color="#666666")
+        ax_k.tick_params(axis="y", labelsize=6.5, colors="#666666")
+
+        ymax_r = 0.01
+        if c0 in runs and runs[c0]["residual"] is not None:
+            e0 = runs[c0]["residual"]["bands"]["high"]["env"][t_mask]
+            ax_t.plot(t_env[t_mask], e0, color="#1f77b4", ls="--", lw=1.25, label="Phase weight = 0")
+            ymax_r = max(ymax_r, float(np.max(e0)))
+        if c5 in runs and runs[c5]["residual"] is not None:
+            e5 = runs[c5]["residual"]["bands"]["high"]["env"][t_mask]
+            ax_t.plot(t_env[t_mask], e5, color="#d62728", ls="-", lw=1.35, label="Phase weight = 5")
+            ymax_r = max(ymax_r, float(np.max(e5)))
+
+        ax_t.set_xlim(t_lo, t_hi)
+        ax_t.set_ylim(0.0, ymax_r * (1.36 if hide_x else 1.22))
+        ax_t.set_zorder(ax_k.get_zorder() + 1)
+        ax_t.patch.set_visible(False)
+        ax_t.set_ylabel("Res. RMS", fontsize=7.5)
+        ax_t.tick_params(axis="y", labelsize=7)
+        ax_t.set_title(sub_title, fontsize=9.0, fontweight="semibold", pad=3)
+        ax_t.grid(True, alpha=0.25)
+        if hide_x:
+            ax_t.set_xticklabels([])
+            h1, l1 = ax_t.get_legend_handles_labels()
+            h2, l2 = ax_k.get_legend_handles_labels()
+            ax_t.legend(h1 + h2, l1 + l2, loc="upper right", ncol=3, fontsize=6.8, frameon=True)
+        else:
+            ax_t.set_xlabel("Time (s)", fontsize=8.5)
+            ax_t.tick_params(axis="x", labelsize=7.5)
+
+
+def make_fig_phase_ducking_traces(
+    records: List[Dict[str, Any]],
+    drum_wav: Optional[Path],
+    out_path: Path,
+    report: Optional[Dict[str, Any]] = None,
+) -> Optional[Path]:
+    """Isolated figure comparing CNN14 and Wavegram high-band (2-12 kHz) residual envelopes over time."""
+    if report is None:
+        report = compute_ducking_report(records, drum_wav, out_dir=None)
+    if report is None:
+        return None
+
+    fig = plt.figure(figsize=(10.2, 4.8), dpi=200)
+    gs = GridSpec(1, 1, figure=fig)
+    _plot_ducking_residual_traces(fig, gs[0, 0], report)
+    fig.suptitle(
+        "Optimization-Mediated Spectral Ducking",
+        fontsize=11.5,
+        fontweight="bold",
+        y=0.98,
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(str(out_path), bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def make_fig_phase_ducking(
+    records: List[Dict[str, Any]],
+    drum_wav: Optional[Path],
+    out_path: Path,
+    report: Optional[Dict[str, Any]] = None,
+) -> Optional[Path]:
+    """
+    Publication figure establishing how magnitude-weighted second-order phase regularization
+    produces rhythmic spectral ducking in the isolated neural residual and final mix.
+    """
+    if report is None:
+        report = compute_ducking_report(records, drum_wav, out_dir=None)
+    if report is None:
+        return None
+
+    runs = report["runs"]
+    orig_stats = report["original"]
+    mech = report["mechanism"]
+    t_env = report["t_env"]
+    rel_ms = report["rel_ms"]
+    orig_low_env = report["orig_low_env"]
+
+    fig = plt.figure(figsize=(15.4, 14.0), dpi=200)
+    gs = GridSpec(4, 3, height_ratios=[1.25, 1.05, 1.05, 1.12], hspace=0.48, wspace=0.28, figure=fig)
+
+    # -----------------------------------------------------------------------
+    # Row 1 Left: 808 Spectrum + Phase-Loss |p_t||p_{t+1}| Weight Concentration
+    # -----------------------------------------------------------------------
+    ax_psd = fig.add_subplot(gs[0, 0])
+    f_psd = mech["psd_freqs"]
+    pxx_db = 10.0 * np.log10(mech["psd_vals"] + 1e-15)
+    f_mask = (f_psd >= 20.0) & (f_psd <= 12000.0)
+    ax_psd.semilogx(f_psd[f_mask], pxx_db[f_mask], color="#222222", lw=1.3)
+    band_shades = [
+        ("low", 30.0, 150.0, "#d62728", "Low\n30-150"),
+        ("mid", 150.0, 2000.0, "#ff7f0e", "Mid\n150-2k"),
+        ("high", 2000.0, 12000.0, "#1f77b4", "High\n2k-12k"),
+    ]
+    ymin, ymax = float(np.percentile(pxx_db[f_mask], 5.0)) - 3.0, float(np.max(pxx_db[f_mask])) + 8.0
+    for bkey, lo, hi, col, blbl in band_shades:
+        ax_psd.axvspan(lo, hi, color=col, alpha=0.11)
+        bm = (f_psd >= lo) & (f_psd < hi)
+        ax_psd.fill_between(f_psd[bm], ymin, pxx_db[bm], color=col, alpha=0.22)
+        pwr_pct = mech["psd_power_frac"][bkey] * 100.0
+        pwt_pct = mech["phase_weight_frac"][bkey] * 100.0
+        x_mid = np.sqrt(lo * hi)
+        ax_psd.text(
+            x_mid,
+            ymax - 2.0,
+            f"{blbl}\n{pwr_pct:.1f}% pwr\n{pwt_pct:.1f}% $\\phi$-wt",
+            ha="center",
+            va="top",
+            fontsize=7.0,
+            fontweight="semibold",
+            color=col,
+            bbox=dict(boxstyle="round,pad=0.18", fc="white", ec=col, alpha=0.82, lw=0.6),
+        )
+    ax_psd.set_xlim(25.0, 12000.0)
+    ax_psd.set_ylim(ymin, ymax)
+    ax_psd.set_xticks([30, 60, 150, 500, 2000, 6000, 12000])
+    ax_psd.set_xticklabels(["30", "60", "150", "500", "2k", "6k", "12k"], fontsize=7.5)
+    ax_psd.set_xlabel("Frequency (Hz)", fontsize=8.5)
+    ax_psd.set_ylabel("PSD (dB)", fontsize=8.5)
+    ax_psd.set_title(
+        f"808 Spectrum & $|p_t||p_{{t+1}}|$ Weight\n"
+        f"(grad$_{{\\phi}}$ kick/quiet: {mech['grad_phase_kick_quiet_ratio']:.1f}x)",
+        fontsize=9.5,
+        fontweight="semibold",
+        pad=5,
+    )
+    ax_psd.grid(True, which="both", alpha=0.25)
+
+    # -----------------------------------------------------------------------
+    # Row 1 Right (cols 1-2): 4.0s Time-Domain Pumping Trace (Isolated Residual)
+    # -----------------------------------------------------------------------
+    _plot_ducking_residual_traces(fig, gs[0, 1:], report)
+
+    # Shared line styles across Rows 2 & 3
+    curve_styles = [
+        ("duck_cnn14_pw0", "CNN14 pw=0", "#1f77b4", "--", 1.5),
+        ("duck_cnn14_pw5", "CNN14 pw=5", "#d62728", "-", 1.8),
+        ("duck_wavegram_pw0", "Wavegram pw=0", "#17becf", "--", 1.5),
+        ("duck_wavegram_pw5", "Wavegram pw=5", "#ff7f0e", "-", 1.8),
+    ]
+
+    # -----------------------------------------------------------------------
+    # Row 2: Final Mix (dreamed_audio.wav) Peri-Kick Envelopes across 3 Bands
+    # -----------------------------------------------------------------------
+    for col_i, (bkey, btitle, _, _) in enumerate(DUCKING_BANDS):
+        ax = fig.add_subplot(gs[1, col_i])
+        ax.axvline(0.0, color="#333333", ls=":", lw=1.0, alpha=0.7)
+        ax.plot(rel_ms, orig_stats["bands"][bkey]["peri_rms"], color="#111111", ls=":", lw=1.4, label="Original 808")
+        for cond, lbl, col, ls, lw in curve_styles:
+            if cond in runs:
+                y = runs[cond]["mix"]["bands"][bkey]["peri_rms"]
+                ax.plot(rel_ms, y, color=col, ls=ls, lw=lw, label=lbl)
+        ax.set_xlim(rel_ms[0], rel_ms[-1])
+        ax.set_title(f"Final Mix: {btitle}", fontsize=9.5, fontweight="semibold", pad=4)
+        ax.tick_params(labelsize=7.5)
+        ax.grid(True, alpha=0.28)
+        if col_i == 0:
+            ax.set_ylabel("Peri-Kick RMS", fontsize=8.5)
+            ax.legend(loc="upper right", fontsize=6.8, frameon=True)
+
+    # -----------------------------------------------------------------------
+    # Row 3: Isolated Neural Residual (dream_residual.wav) Peri-Kick Gain (dB)
+    # -----------------------------------------------------------------------
+    for col_i, (bkey, btitle, _, _) in enumerate(DUCKING_BANDS):
+        ax = fig.add_subplot(gs[2, col_i])
+        ax.axhline(0.0, color="#666666", ls=":", lw=0.9, alpha=0.8)
+        ax.axvline(0.0, color="#333333", ls=":", lw=1.0, alpha=0.7)
+        for cond, lbl, col, ls, lw in curve_styles:
+            if cond in runs and runs[cond]["residual"] is not None:
+                y_db = runs[cond]["residual"]["bands"][bkey]["peri_rel_db"]
+                ax.plot(rel_ms, y_db, color=col, ls=ls, lw=lw, label=lbl)
+        ax.set_xlim(rel_ms[0], rel_ms[-1])
+        ax.set_xlabel("Time Relative to Kick Onset (ms)", fontsize=8.0)
+        ax.set_title(f"Isolated Residual: {btitle}", fontsize=9.5, fontweight="semibold", pad=4)
+        ax.tick_params(labelsize=7.5)
+        ax.grid(True, alpha=0.28)
+        if col_i == 0:
+            ax.set_ylabel(r"$\Delta$RMS vs Pre-Kick (dB)", fontsize=8.5)
+            ax.legend(loc="upper right", fontsize=6.8, frameon=True)
+
+    # -----------------------------------------------------------------------
+    # Row 4: Quantitative Hypothesis Diagnostics (A: Masking vs B: Ducking vs C: Clipping)
+    # -----------------------------------------------------------------------
+    bar_conds = [c for c in ("duck_cnn14_pw0", "duck_cnn14_pw5", "duck_wavegram_pw0", "duck_wavegram_pw5") if c in runs]
+    short_names = [runs[c]["label"].replace("Wavegram ", "WG\n").replace("CNN14 ", "CNN14\n") for c in bar_conds]
+    x_pos = np.arange(len(bar_conds))
+    w = 0.36
+
+    # Panel 4A: High-Band (2-12 kHz) Kick Modulation Depth (dB)
+    ax_mod = fig.add_subplot(gs[3, 0])
+    mix_mod = [runs[c]["mix"]["bands"]["high"]["kick_vs_pre_db"] for c in bar_conds]
+    res_mod = [
+        runs[c]["residual"]["bands"]["high"]["kick_vs_pre_db"] if runs[c]["residual"] is not None else 0.0
+        for c in bar_conds
+    ]
+    b1 = ax_mod.bar(x_pos - w / 2, mix_mod, w, label="Final Mix", color="#1f77b4", alpha=0.88, edgecolor="k", lw=0.5)
+    b2 = ax_mod.bar(x_pos + w / 2, res_mod, w, label="Isolated Residual", color="#d62728", alpha=0.88, edgecolor="k", lw=0.5)
+    ax_mod.axhline(0.0, color="#333333", lw=0.8)
+    ax_mod.set_xticks(x_pos)
+    ax_mod.set_xticklabels(short_names, fontsize=7.5)
+    ax_mod.set_ylabel("Kick vs Pre-Kick (dB)", fontsize=8.0)
+    ax_mod.set_title("High-Band (2-12 kHz) Kick Modulation", fontsize=9.5, fontweight="semibold")
+    ax_mod.legend(fontsize=7.5, loc="lower left")
+    ax_mod.grid(True, axis="y", alpha=0.3)
+    ymin_m = min(min(mix_mod), min(res_mod), -2.0)
+    ymax_m = max(max(mix_mod), max(res_mod), 2.0)
+    ax_mod.set_ylim(ymin_m * 1.18 - 1.5, ymax_m + 3.8)
+    for bar in list(b1) + list(b2):
+        val = bar.get_height()
+        va = "bottom" if val >= 0 else "top"
+        dy = 0.45 if val >= 0 else -0.55
+        ax_mod.text(bar.get_x() + bar.get_width() / 2, val + dy, f"{val:+.1f}", ha="center", va=va, fontsize=6.6)
+
+    # Panel 4B: High-Band vs Kick Envelope Correlation (r)
+    ax_corr = fig.add_subplot(gs[3, 1])
+    mix_corr = [runs[c]["mix"]["bands"]["high"]["corr_with_orig_kick"] for c in bar_conds]
+    res_corr = [
+        runs[c]["residual"]["bands"]["high"]["corr_with_orig_kick"] if runs[c]["residual"] is not None else 0.0
+        for c in bar_conds
+    ]
+    c1 = ax_corr.bar(x_pos - w / 2, mix_corr, w, label="Final Mix", color="#1f77b4", alpha=0.88, edgecolor="k", lw=0.5)
+    c2 = ax_corr.bar(x_pos + w / 2, res_corr, w, label="Isolated Residual", color="#d62728", alpha=0.88, edgecolor="k", lw=0.5)
+    ax_corr.axhline(0.0, color="#333333", lw=0.8)
+    ax_corr.set_xticks(x_pos)
+    ax_corr.set_xticklabels(short_names, fontsize=7.5)
+    ax_corr.set_ylabel("Pearson r w/ Kick Env.", fontsize=8.0)
+    ax_corr.set_ylim(-1.02, 0.48)
+    ax_corr.set_title("High-Band vs. Kick Correlation (r < 0 = Ducking)", fontsize=9.5, fontweight="semibold")
+    ax_corr.legend(fontsize=7.5, loc="upper right")
+    ax_corr.grid(True, axis="y", alpha=0.3)
+    for bar in list(c1) + list(c2):
+        val = bar.get_height()
+        va = "bottom" if val >= 0 else "top"
+        dy = 0.02 if val >= 0 else -0.03
+        ax_corr.text(bar.get_x() + bar.get_width() / 2, val + dy, f"{val:+.2f}", ha="center", va=va, fontsize=6.6)
+
+    # Panel 4C: Crest Factor & Near-Clamp Saturation (Testing Clipping Hypothesis C)
+    ax_cr = fig.add_subplot(gs[3, 2])
+    crest_labels = ["Orig\n808"] + short_names
+    x_cr = np.arange(len(crest_labels))
+    w_cr = 0.37
+    mix_crest = [orig_stats["headroom"]["crest_db"]] + [runs[c]["mix"]["headroom"]["crest_db"] for c in bar_conds]
+    mix_clip = [orig_stats["headroom"]["near_clamp_pct"]] + [runs[c]["mix"]["headroom"]["near_clamp_pct"] for c in bar_conds]
+    res_crest = [0.0] + [
+        runs[c]["residual"]["headroom"]["crest_db"] if runs[c]["residual"] is not None else 0.0
+        for c in bar_conds
+    ]
+    res_clip = [0.0] + [
+        runs[c]["residual"]["headroom"]["near_clamp_pct"] if runs[c]["residual"] is not None else 0.0
+        for c in bar_conds
+    ]
+    ax_cr.bar(x_cr[0], mix_crest[0], w_cr * 1.05, color="#555555", alpha=0.85, edgecolor="k", lw=0.5, label="Original")
+    ax_cr.bar(x_cr[1:] - w_cr / 2, mix_crest[1:], w_cr, color="#1f77b4", alpha=0.88, edgecolor="k", lw=0.5, label="Final Mix")
+    ax_cr.bar(x_cr[1:] + w_cr / 2, res_crest[1:], w_cr, color="#d62728", alpha=0.88, edgecolor="k", lw=0.5, label="Isolated Res.")
+    ax_cr.set_xticks(x_cr)
+    ax_cr.set_xticklabels(crest_labels, fontsize=7.5)
+    ax_cr.set_ylabel("Crest Factor (dB)", fontsize=8.0)
+    ax_cr.set_ylim(0.0, max(mix_crest + res_crest) * 1.42)
+    ax_cr.set_title("Crest Factor (dB) & Near-Limit % (|x| >= 0.94)", fontsize=9.5, fontweight="semibold")
+    ax_cr.legend(fontsize=7.0, loc="upper center", ncol=3, frameon=True, columnspacing=0.9)
+    ax_cr.grid(True, axis="y", alpha=0.3)
+    ax_cr.text(x_cr[0], mix_crest[0] + 0.3, f"{mix_crest[0]:.1f}\n{mix_clip[0]:.3f}%", ha="center", va="bottom", fontsize=5.8)
+    for idx_b in range(1, len(x_cr)):
+        ax_cr.text(
+            x_cr[idx_b] - w_cr / 2 - 0.03, mix_crest[idx_b] + 0.3,
+            f"{mix_crest[idx_b]:.1f}\n{mix_clip[idx_b]:.3f}%",
+            ha="center", va="bottom", fontsize=5.5,
+        )
+        ax_cr.text(
+            x_cr[idx_b] + w_cr / 2 + 0.03, res_crest[idx_b] + 0.3,
+            f"{res_crest[idx_b]:.1f}\n{res_clip[idx_b]:.3f}%",
+            ha="center", va="bottom", fontsize=5.5,
+        )
+
+    fig.suptitle(
+        "Phase Regularization Creates Optimization-Time Spectral Ducking on 808 Loop (pw=0 vs. pw=5)",
+        fontsize=12.5,
+        fontweight="bold",
+        y=0.985,
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(str(out_path), bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
 # ---------------------------------------------------------------------------
 # Export Tables & Main CLI
 # ---------------------------------------------------------------------------
@@ -1910,7 +2642,7 @@ def save_metrics_tables(records: List[Dict[str, Any]], out_dir: Path) -> None:
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run controlled evaluation experiments & generate figures for the AudioDelerium paper."
+        description="Run controlled evaluation experiments & generate figures for the AudioDelirium paper."
     )
     parser.add_argument(
         "--out-dir", "-o", type=Path, default=Path("results/paper_eval"),
@@ -1918,8 +2650,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--suites", nargs="+",
-        default=["layers", "channels", "schedules", "ablations", "phase", "classes"],
-        choices=["layers", "channels", "schedules", "ablations", "phase", "classes"],
+        default=["layers", "channels", "schedules", "ablations", "phase", "classes", "ducking"],
+        choices=["layers", "channels", "schedules", "ablations", "phase", "classes", "ducking"],
         help="Which evaluation suites to run.",
     )
     parser.add_argument(
@@ -1931,6 +2663,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--schedule-steps", type=int, default=48,
         help="Optimization steps for multi-stage schedules (default: 48, divisible by 6 stages).",
+    )
+    parser.add_argument(
+        "--ducking-steps", type=int, default=50,
+        help="Optimization steps for the 808 phase-ducking suite (default: 50).",
     )
     parser.add_argument(
         "--probe-cutoff", type=float, default=14000.0,
@@ -1948,6 +2684,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--musical-input", type=Path, default=Path("input_audio/eq_piano.m4a"),
         help="Optional musical source audio for schedule comparison alongside white noise.",
     )
+    parser.add_argument(
+        "--drum-input", type=Path, default=Path("input_audio/808_test.wav"),
+        help="Optional rhythmic 808 drum loop audio for the phase-ducking suite.",
+    )
     parser.add_argument("--device", type=str, default=None, help="Device ('cuda', 'cpu', or auto).")
     parser.add_argument("--overwrite", action="store_true", help="Re-run even if dreamed_audio.wav already exists.")
     parser.add_argument("--figures-only", action="store_true", help="Skip optimization and build metrics/figures from existing runs.")
@@ -1962,6 +2702,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         args.duration = 1.0
         args.steps = 12
         args.schedule_steps = 12
+        args.ducking_steps = 12
         args.channels = [0, 16, 32, 64, 96, 128]
 
     device = torch.device(args.device) if args.device else torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1975,6 +2716,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             args.out_dir / "inputs" / "musical_excerpt.wav",
             max_duration_s=args.duration,
         )
+    drum_wav = None
+    cached_drum = args.out_dir / "inputs" / "drum_loop_ref.wav"
+    if args.drum_input and args.drum_input.exists():
+        drum_wav = ensure_drum_loop_wav(args.drum_input, cached_drum)
+    elif cached_drum.exists():
+        drum_wav = cached_drum
 
     jobs = build_experiment_jobs(
         suites=args.suites,
@@ -1986,6 +2733,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         probe_cutoff=args.probe_cutoff,
         channel_layer=args.channel_layer,
         channels=args.channels,
+        drum_wav=drum_wav,
+        ducking_steps=args.ducking_steps,
     )
     print(f"Planned {len(jobs)} evaluation runs across suites: {args.suites}")
 
@@ -1998,6 +2747,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     )
 
     save_metrics_tables(records, args.out_dir)
+    ducking_report = compute_ducking_report(records, drum_wav, out_dir=args.out_dir)
 
     fig_dir = args.out_dir / "figures"
     generated = [
@@ -2013,12 +2763,16 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             title_suffix=" (Musical Source)",
         ),
         make_fig4_ablations(records, fig_dir / "fig4_control_ablations.png"),
+        make_fig4_ablations(records, fig_dir / "fig4_control_ablations_small.png", include_freq_scale=False),
         make_fig_portrait_layers(records, fig_dir / "fig_portrait_layers.png"),
+        make_fig_portrait_layers(records, fig_dir / "fig_portrait_layers_small.png", log_mel_only=True),
         make_fig_portrait_channels(records, fig_dir / "fig_portrait_channels.png"),
         make_fig_portrait_musical(records, musical_wav, fig_dir / "fig_portrait_musical_schedules.png"),
         make_fig_phase_modes(records, fig_dir / "fig_phase_modes.png"),
         make_fig_phase_coherence_bar(records, fig_dir / "fig_phase_coherence_bar.png"),
         make_fig_class_transformation(records, musical_wav, fig_dir / "fig_class_transformation.png", device),
+        make_fig_phase_ducking(records, drum_wav, fig_dir / "fig_phase_ducking.png", report=ducking_report),
+        make_fig_phase_ducking_traces(records, drum_wav, fig_dir / "fig_phase_ducking_traces.png", report=ducking_report),
     ]
     print("\nGenerated figures:")
     for p in generated:

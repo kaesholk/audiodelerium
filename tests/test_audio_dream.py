@@ -1,5 +1,5 @@
 """
-Unit tests for AudioDelerium: STFT spectrogram inversion, PANNs model, and engine.
+Unit tests for AudioDelirium: STFT spectrogram inversion, PANNs model, and engine.
 """
 
 from pathlib import Path
@@ -9,15 +9,15 @@ import pytest
 import soundfile as sf
 import torch
 
-from audiodelerium.engine import (
-    AudioDeleriumEngine,
+from audiodelirium.engine import (
+    AudioDeliriumEngine,
     build_spectral_mask,
     load_audio,
     parse_f0,
     phase_continuity_loss,
 )
-from audiodelerium.panns import PANNsCNN14, WavegramCNN14
-from audiodelerium.spectrogram import (
+from audiodelirium.panns import PANNsCNN14, WavegramCNN14
+from audiodelirium.spectrogram import (
     audio_to_stft,
     griffin_lim_refine,
     stft_to_audio,
@@ -99,7 +99,7 @@ def test_panns_architecture(device):
 
 
 def test_audio_dream_engine_mini_run(device, dummy_wav, tmp_path):
-    engine = AudioDeleriumEngine(device=device)
+    engine = AudioDeliriumEngine(device=device)
     out_dir = tmp_path / "audio_dream_native"
 
     res_wav = engine.dream(
@@ -118,7 +118,7 @@ def test_audio_dream_engine_mini_run(device, dummy_wav, tmp_path):
 
 
 def test_audio_dream_engine_target_class_mini_run(device, dummy_wav, tmp_path):
-    engine = AudioDeleriumEngine(device=device)
+    engine = AudioDeliriumEngine(device=device)
     out_dir = tmp_path / "audio_dream_native_class"
 
     res_wav = engine.dream(
@@ -137,7 +137,7 @@ def test_audio_dream_engine_target_class_mini_run(device, dummy_wav, tmp_path):
 
 
 def test_audio_dream_engine_channel_mini_run(device, dummy_wav, tmp_path):
-    engine = AudioDeleriumEngine(device=device)
+    engine = AudioDeliriumEngine(device=device)
     out_dir = tmp_path / "audio_dream_native_channel"
 
     res_wav = engine.dream(
@@ -158,7 +158,7 @@ def test_audio_dream_engine_channel_mini_run(device, dummy_wav, tmp_path):
 
 
 def test_audio_dream_engine_init_noise_residual(device, dummy_wav, tmp_path):
-    engine = AudioDeleriumEngine(device=device)
+    engine = AudioDeliriumEngine(device=device)
     out_dir = tmp_path / "audio_dream_native_noise"
 
     res_wav = engine.dream(
@@ -221,7 +221,7 @@ def test_build_spectral_mask():
 
 
 def test_audio_dream_engine_freq_scales(device, dummy_wav, tmp_path):
-    engine = AudioDeleriumEngine(device=device)
+    engine = AudioDeliriumEngine(device=device)
 
     for scale in ["log", "harmonic"]:
         out_dir = tmp_path / f"audio_dream_{scale}"
@@ -245,7 +245,7 @@ def test_audio_dream_engine_freq_scales(device, dummy_wav, tmp_path):
 
 
 def test_audio_dream_engine_phase_modes(device, dummy_wav, tmp_path):
-    engine = AudioDeleriumEngine(device=device)
+    engine = AudioDeliriumEngine(device=device)
 
     for p_mode in ["hybrid", "griffin-lim"]:
         out_dir = tmp_path / f"audio_dream_phase_{p_mode}"
@@ -290,7 +290,7 @@ def test_wavegram_architecture(device):
 
 
 def test_wavegram_dream_engine_mini_run(device, dummy_wav, tmp_path):
-    engine = AudioDeleriumEngine(device=device)
+    engine = AudioDeliriumEngine(device=device)
     out_dir = tmp_path / "audio_dream_wavegram_class"
 
     res_wav = engine.dream(
@@ -311,7 +311,7 @@ def test_wavegram_dream_engine_mini_run(device, dummy_wav, tmp_path):
 
 
 def test_wavegram_dream_layer_channel_mini_run(device, dummy_wav, tmp_path):
-    engine = AudioDeleriumEngine(device=device)
+    engine = AudioDeliriumEngine(device=device)
     out_dir = tmp_path / "audio_dream_wavegram_channel"
 
     # Test dreaming into 1D front-end layer channel
@@ -333,7 +333,7 @@ def test_wavegram_dream_layer_channel_mini_run(device, dummy_wav, tmp_path):
 
 
 def test_audio_dream_engine_speed_varispeed(device, dummy_wav, tmp_path):
-    engine = AudioDeleriumEngine(device=device)
+    engine = AudioDeliriumEngine(device=device)
 
     # Read original audio to check length
     orig_data, orig_sr = sf.read(str(dummy_wav))
@@ -370,7 +370,7 @@ def test_audio_dream_engine_speed_varispeed(device, dummy_wav, tmp_path):
 
 
 def test_audio_dream_engine_layer_schedule(device, dummy_wav, tmp_path):
-    engine = AudioDeleriumEngine(device=device)
+    engine = AudioDeliriumEngine(device=device)
 
     # 1. Comma-separated schedule on CNN14
     out_dir1 = tmp_path / "audio_dream_sched_cnn14"
@@ -432,7 +432,7 @@ def test_audio_dream_engine_layer_schedule(device, dummy_wav, tmp_path):
 
 
 def test_cli_layer_schedule_args():
-    from audiodelerium.cli import parse_args
+    from audiodelirium.cli import parse_args
 
     args = parse_args(["-i", "dummy.wav", "--layers", "pre_block1,conv_block3,class", "--speed", "1.5"])
     assert args.layer_schedule == "pre_block1,conv_block3,class"
@@ -442,7 +442,7 @@ def test_cli_layer_schedule_args():
 
 
 def test_target_precedence_and_channel_validation(device, dummy_wav, tmp_path):
-    engine = AudioDeleriumEngine(device=device)
+    engine = AudioDeliriumEngine(device=device)
 
     # Channel without layer defaults consistently to pre_block2 on wavegram
     res_wav = engine.dream(
@@ -489,7 +489,7 @@ def test_griffin_lim_residual_isolation_and_orig_mix_scale(device, tmp_path):
     in_wav = tmp_path / "quiet.wav"
     sf.write(str(in_wav), quiet, sr)
 
-    engine = AudioDeleriumEngine(device=device)
+    engine = AudioDeliriumEngine(device=device)
 
     # Zero-step-change + Griffin-Lim should yield silence in residual (no phase-mismatch carrier leakage)
     out_gl = engine.dream(
@@ -539,7 +539,7 @@ def test_load_audio(dummy_wav):
 
 
 def test_audio_dream_engine_negative_speed(device, dummy_wav, tmp_path):
-    engine = AudioDeleriumEngine(device=device)
+    engine = AudioDeliriumEngine(device=device)
     out_dir = tmp_path / "audio_dream_neg_speed"
 
     # --speed -2 should be converted to 0.5x
@@ -558,7 +558,7 @@ def test_audio_dream_engine_negative_speed(device, dummy_wav, tmp_path):
 
 
 def test_coprime_varispeed_and_bounds(device, dummy_wav, tmp_path):
-    engine = AudioDeleriumEngine(device=device)
+    engine = AudioDeliriumEngine(device=device)
 
     # Decimal speed that previously caused coprime polyphase hang (44100 * 1.33 vs 32000)
     res_wav = engine.dream(
@@ -588,7 +588,7 @@ def test_coprime_varispeed_and_bounds(device, dummy_wav, tmp_path):
 
 
 def test_phase_continuity_and_wavegram_regularization(device, dummy_wav, tmp_path):
-    from audiodelerium.panns import STFT
+    from audiodelirium.panns import STFT
 
     stft = STFT(1024, 320).to(device)
     t = torch.arange(32000, device=device, dtype=torch.float32) / 32000.0
@@ -606,7 +606,7 @@ def test_phase_continuity_and_wavegram_regularization(device, dummy_wav, tmp_pat
     assert err_noise.item() > 0.2
 
     # Wavegram must actively optimize with phase_weight > 0 (not silently ignore it)
-    engine = AudioDeleriumEngine(device=device)
+    engine = AudioDeliriumEngine(device=device)
     np.random.seed(7)
     torch.manual_seed(7)
     out_zero = engine.dream(
@@ -670,7 +670,7 @@ def test_evaluate_paper_descriptors_resampling_and_diagonal(tmp_path):
 
 
 def test_chunked_gradient_accumulation(device, tmp_path):
-    from audiodelerium.cli import parse_args
+    from audiodelirium.cli import parse_args
 
     args = parse_args(["-i", "dummy.wav", "--chunk-seconds", "10.0"])
     assert args.chunk_seconds == 10.0
@@ -683,7 +683,7 @@ def test_chunked_gradient_accumulation(device, tmp_path):
     long_wav = tmp_path / "five_sec.wav"
     sf.write(str(long_wav), stereo, sr)
 
-    engine = AudioDeleriumEngine(device=device)
+    engine = AudioDeliriumEngine(device=device)
     out = engine.dream(
         input_audio_path=long_wav,
         output_dir=tmp_path / "chunked_out",
@@ -709,5 +709,84 @@ def test_chunked_gradient_accumulation(device, tmp_path):
             num_steps=1,
             load_pretrained=False,
         )
+
+
+def test_evaluate_paper_ducking_report_and_figure(tmp_path):
+    from scripts.evaluate_paper import (
+        build_experiment_jobs,
+        compute_ducking_report,
+        make_fig_phase_ducking,
+    )
+
+    sr = 32000
+    dur_s = 2.0
+    t = np.linspace(0, dur_s, int(sr * dur_s), endpoint=False)
+    # Synthetic 60 Hz 808-like kicks at t = 0.4s, 1.0s, 1.6s + steady 5 kHz texture
+    kicks = np.zeros_like(t)
+    for t0 in (0.4, 1.0, 1.6):
+        dt = np.maximum(0.0, t - t0)
+        env = (t >= t0) * np.exp(-dt / 0.08)
+        kicks += 0.6 * env * np.sin(2.0 * np.pi * 60.0 * dt)
+    hf_steady = 0.04 * np.sin(2.0 * np.pi * 5000.0 * t)
+    drum_wav = tmp_path / "kick_loop.wav"
+    sf.write(str(drum_wav), (kicks + hf_steady).astype(np.float32), sr)
+
+    jobs = build_experiment_jobs(
+        suites=["ducking"],
+        ref_noise_wav=drum_wav,
+        musical_wav=None,
+        seeds=[42],
+        steps=12,
+        schedule_steps=12,
+        probe_cutoff=8000.0,
+        channel_layer="conv_block3",
+        channels=[0],
+        drum_wav=drum_wav,
+        ducking_steps=10,
+    )
+    assert len(jobs) == 4
+    assert {j["condition"] for j in jobs} == {
+        "duck_cnn14_pw0",
+        "duck_cnn14_pw5",
+        "duck_wavegram_pw0",
+        "duck_wavegram_pw5",
+    }
+
+    # Build synthetic outputs where pw=5 ducks 5 kHz residual during kicks
+    kick_gate = np.ones_like(t)
+    for t0 in (0.4, 1.0, 1.6):
+        dt = np.maximum(0.0, t - t0)
+        kick_gate *= 1.0 - 0.92 * ((t >= t0) * np.exp(-dt / 0.14))
+
+    records = []
+    for job in jobs:
+        rdir = tmp_path / "runs" / job["condition"]
+        rdir.mkdir(parents=True, exist_ok=True)
+        is_pw5 = job["phase_weight"] > 0
+        res = (hf_steady * (kick_gate if is_pw5 else 1.0)).astype(np.float32)
+        mix = (kicks + res).astype(np.float32)
+        wav_p = rdir / "dreamed_audio.wav"
+        res_p = rdir / "dream_residual.wav"
+        sf.write(str(wav_p), mix, sr)
+        sf.write(str(res_p), (res / (np.max(np.abs(res)) + 1e-8) * 0.95).astype(np.float32), sr)
+        records.append({
+            "suite": "ducking",
+            "condition": job["condition"],
+            "label": job["label"],
+            "model_type": job["model_type"],
+            "seed": 42,
+            "wav_path": str(wav_p),
+        })
+
+    report = compute_ducking_report(records, drum_wav, out_dir=tmp_path)
+    assert report is not None
+    assert report["num_kicks_detected"] == 3
+    assert (tmp_path / "ducking_analysis.json").exists()
+    assert report["runs"]["duck_cnn14_pw5"]["residual"]["bands"]["high"]["kick_vs_pre_db"] < -6.0
+    assert report["runs"]["duck_cnn14_pw0"]["residual"]["bands"]["high"]["kick_vs_pre_db"] > -1.0
+
+    fig_path = make_fig_phase_ducking(records, drum_wav, tmp_path / "fig_phase_ducking.png", report=report)
+    assert fig_path is not None and fig_path.exists() and fig_path.stat().st_size > 0
+
 
 

@@ -1,6 +1,6 @@
-# AudioDelerium
+# AudioDelirium
 
-**AudioDelerium** is a PyTorch library and CLI for gradient-based activation maximization on audio waveforms using PANNs (*Pretrained Audio Neural Networks*) trained on 527 of AudioSet's classes.
+**AudioDelirium** is a PyTorch library and CLI for gradient-based activation maximization on audio waveforms using PANNs (*Pretrained Audio Neural Networks*) trained on 527 of AudioSet's classes.
 
 It optimizes an audio waveform directly via AdamW to maximize target class logits or intermediate layer L2 activations in either **Wavegram-CNN14** (`wavegram`, raw 1D waveform + 2D CNN) or **CNN14** (`cnn14`, 64-bin log-mel spectrogram + 2D CNN).
 
@@ -19,19 +19,19 @@ pip install -e .
 - `numpy >= 1.22.0`, `matplotlib >= 3.7.0`, `tqdm >= 4.65.0`
 - `scipy` (optional, used by `scripts/evaluate_paper.py`)
 
-Pretrained PANNs weights (`Wavegram_Cnn14_mAP=0.389.pth`, ~309 MB; `Cnn14_mAP=0.431.pth`, ~312 MB) and AudioSet class labels (`class_labels_indices.csv`) are downloaded and cached automatically in `~/.cache/audiodelerium/panns/`.
+Pretrained PANNs weights (`Wavegram_Cnn14_mAP=0.389.pth`, ~309 MB; `Cnn14_mAP=0.431.pth`, ~312 MB) and AudioSet class labels (`class_labels_indices.csv`) are downloaded and cached automatically in `~/.cache/audiodelirium/panns/`.
 
 ---
 
 ## CLI Usage
 
-Run via the installed `audiodelerium` command or `python -m audiodelerium`.
+Run via the installed `audiodelirium` command or `python -m audiodelirium`.
 
 ### Target Class Maximization
 ```bash
 # Maximize an AudioSet class by name or integer ID using Wavegram-CNN14 (default)
-audiodelerium -i input.wav --target-class "Synthesizer" --steps 30 -o results/synth_wavegram
-audiodelerium -i input.wav --target-class 158 --model cnn14 --steps 30 -o results/synth_cnn14
+audiodelirium -i input.wav --target-class "Synthesizer" --steps 30 -o results/synth_wavegram
+audiodelirium -i input.wav --target-class 158 --model cnn14 --steps 30 -o results/synth_cnn14
 ```
 
 ### Layer & Channel Maximization
@@ -41,15 +41,15 @@ Available target layers:
 
 ```bash
 # Maximize mean squared activation of a layer or a single channel
-audiodelerium -i input.wav --model wavegram --layer pre_block2 --channel 10 -o results/wg_ch10
-audiodelerium -i input.wav --model cnn14 --layer conv_block3 --channel 42 -o results/cnn_ch42
+audiodelirium -i input.wav --model wavegram --layer pre_block2 --channel 10 -o results/wg_ch10
+audiodelirium -i input.wav --model cnn14 --layer conv_block3 --channel 42 -o results/cnn_ch42
 ```
 
 ### Layer Scheduling
 Split optimization steps evenly across a comma-separated sequence of layers and/or classes:
 ```bash
-audiodelerium -i input.wav --model wavegram --layers "pre_block1,conv_block3,class" --target-class "Synthesizer" --steps 30 -o results/sched
-audiodelerium -i input.wav --model wavegram --layers "pre_block2,class:Electric guitar,class:Synthesizer" --steps 30 -o results/morph
+audiodelirium -i input.wav --model wavegram --layers "pre_block1,conv_block3,class" --target-class "Synthesizer" --steps 30 -o results/sched
+audiodelirium -i input.wav --model wavegram --layers "pre_block2,class:Electric guitar,class:Synthesizer" --steps 30 -o results/morph
 ```
 
 ### Frequency-Domain
@@ -59,14 +59,14 @@ Apply a zero-phase FFT mask to parameter gradients at each step:
 - `harmonic`: Gaussian comb at integer multiples $k \cdot f_0$ (`--f0` in Hz or note name, default `A2`; `--freq-cutoff`, default `5000` Hz)
 
 ```bash
-audiodelerium -i input.wav --layer conv_block3 --freq-scale log --freq-cutoff 4500
-audiodelerium -i input.wav --layer conv_block3 --freq-scale harmonic --f0 C3
+audiodelirium -i input.wav --layer conv_block3 --freq-scale log --freq-cutoff 4500
+audiodelirium -i input.wav --layer conv_block3 --freq-scale harmonic --f0 C3
 ```
 
 ### Phase Regularization
 ```bash
 # Second-order inter-frame phase continuity regularizer + Griffin-Lim warm-started post-processing
-audiodelerium -i input.wav --layer conv_block3 --phase-weight 1.0 --phase-mode hybrid
+audiodelirium -i input.wav --layer conv_block3 --phase-weight 1.0 --phase-mode hybrid
 ```
 
 ### Varispeed Time Scaling
@@ -75,17 +75,17 @@ Resample input audio by `speed` prior to 32 kHz optimization, then apply inverse
 - `0 < speed < 1.0` or `speed <= -1.0` (interpreted as `1 / |speed|`): expands duration before optimization and compresses afterward (scales dreamed frequencies up by `1 / speed_factor`).
 
 ```bash
-audiodelerium -i input.wav --target-class "Synthesizer" --speed 2.0 -o results/speed_2x
-audiodelerium -i input.wav --target-class "Synthesizer" --speed -2 -o results/speed_half
+audiodelirium -i input.wav --target-class "Synthesizer" --speed 2.0 -o results/speed_2x
+audiodelirium -i input.wav --target-class "Synthesizer" --speed -2 -o results/speed_half
 ```
 
 ### Noise Initialization, Residual Mixing & Chunking
 ```bash
 # Optimize starting from Gaussian noise and output only the optimization delta
-audiodelerium -i input.wav --layer conv_block3 --init-noise --orig-mix 0.0 -o results/from_noise
+audiodelirium -i input.wav --layer conv_block3 --init-noise --orig-mix 0.0 -o results/from_noise
 
 # Adjust gradient-accumulation window size (in seconds at 32 kHz) for long inputs
-audiodelerium -i long_input.m4a --chunk-seconds 15.0 -o results/long_run
+audiodelirium -i long_input.m4a --chunk-seconds 15.0 -o results/long_run
 ```
 
 ### CLI Options
@@ -128,10 +128,10 @@ Each run writes four files to `--out-dir`:
 
 ```python
 import torch
-from audiodelerium import AudioDeleriumEngine
+from audiodelirium import AudioDeliriumEngine
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-engine = AudioDeleriumEngine(device=device)
+engine = AudioDeliriumEngine(device=device)
 
 wav_path = engine.dream(
     input_audio_path="input.wav",

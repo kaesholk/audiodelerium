@@ -3,11 +3,11 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "audiodelerium"
+name = "audiodelirium"
 version = "0.1.0"
 description = "Audio DeepDream: Differentiable Audio-Native Neural Synthesis & Activation Maximization"
 readme = "README.md"
-authors = [{ name = "AudioDelerium Research" }]
+authors = [{ name = "AudioDelirium Research" }]
 requires-python = ">=3.10"
 dependencies = [
     "torch>=2.0.0",
@@ -20,10 +20,10 @@ dependencies = [
 ]
 
 [project.scripts]
-audiodelerium = "audiodelerium.cli:main"
+audiodelirium = "audiodelirium.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["audiodelerium*"]
+include = ["audiodelirium*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

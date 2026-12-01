@@ -1,10 +1,10 @@
 """
-AudioDelerium: Differentiable Audio DeepDream in Python.
+AudioDelirium: Differentiable Audio DeepDream in Python.
 Audio-Native Neural Synthesis & Activation Maximization (PANNs CNN14).
 """
 
 from .engine import (
-    AudioDeleriumEngine,
+    AudioDeliriumEngine,
     build_spectral_mask,
     load_audio,
     parse_f0,
@@ -21,7 +21,7 @@ from .spectrogram import (
 __version__ = "0.1.0"
 
 __all__ = [
-    "AudioDeleriumEngine",
+    "AudioDeliriumEngine",
     "load_audio",
     "PANNsCNN14",
     "WavegramCNN14",

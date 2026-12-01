@@ -1,6 +1,6 @@
 """
-Main module execution entrypoint for AudioDelerium:
-python -m audiodelerium
+Main module execution entrypoint for AudioDelirium:
+python -m audiodelirium
 """
 
 from .cli import main

@@ -1,5 +1,5 @@
 """
-Batch-process segmented AudioSet ontology clips with AudioDelerium (CNN14) and
+Batch-process segmented AudioSet ontology clips with AudioDelirium (CNN14) and
 reassemble them in exact chronological order into a single processed WAV track.
 
 For each non-deleted segment in `ontology_segments.csv`:
@@ -26,8 +26,8 @@ import soundfile as sf
 import torch
 
 import audiodream.engine as ad_engine
-from audiodelerium.engine import AudioDeleriumEngine
-from audiodelerium.panns import load_model
+from audiodelirium.engine import AudioDeliriumEngine
+from audiodelirium.panns import load_model
 
 
 DEFAULT_FALLBACK_LAYERS = "conv_block6,conv_block5,conv_block4,conv_block3,conv_block2,conv_block1"
@@ -35,7 +35,7 @@ DEFAULT_FALLBACK_LAYERS = "conv_block6,conv_block5,conv_block4,conv_block3,conv_
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Batch-process AudioSet ontology segments with AudioDelerium and reassemble."
+        description="Batch-process AudioSet ontology segments with AudioDelirium and reassemble."
     )
     parser.add_argument(
         "--csv",
@@ -53,7 +53,7 @@ def parse_args() -> argparse.Namespace:
         "--out-dir",
         type=Path,
         default=Path("results/ontology/processed_segments"),
-        help="Root output directory for per-segment AudioDelerium outputs.",
+        help="Root output directory for per-segment AudioDelirium outputs.",
     )
     parser.add_argument(
         "--reassembled-out",
@@ -111,7 +111,7 @@ def build_equivalent_cli(
 ) -> str:
     speed_arg = str(int(speed)) if float(speed).is_integer() else str(speed)
     parts = [
-        "audiodelerium",
+        "audiodelirium",
         "-i", str(clip_rel_path),
         "--model", "cnn14",
     ]
@@ -222,7 +222,7 @@ def main() -> None:
         )
 
     ad_engine.load_model = cached_load_model
-    engine = AudioDeleriumEngine(device=device)
+    engine = AudioDeliriumEngine(device=device)
 
     manifest_rows: List[Dict[str, str]] = []
     t_batch_start = time.time()

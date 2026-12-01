@@ -23,8 +23,8 @@ AUDIOSET_LABELS_URL = "https://raw.githubusercontent.com/qiuqiangkong/audioset_t
 
 
 def _get_cache_dir() -> Path:
-    """Returns the local cache directory for audiodelerium weights and metadata."""
-    cache_dir = Path.home() / ".cache" / "audiodelerium" / "panns"
+    """Returns the local cache directory for audiodelirium weights and metadata."""
+    cache_dir = Path.home() / ".cache" / "audiodelirium" / "panns"
     cache_dir.mkdir(parents=True, exist_ok=True)
     return cache_dir
 
